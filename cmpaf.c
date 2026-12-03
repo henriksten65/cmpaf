@@ -780,6 +780,7 @@ hs_get_current_dir_name(void)
 #endif
 
 static EntryInfo *add_to_collection(char *path, const char *entry_name, hs_stat_s *buf);
+static TBool depth_allows_entries(uint32_t depth);
 static void collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, uint32_t entry_name_len, uint32_t depth,
                              const hs_stat_s *expected, int parent_fd);
 
@@ -832,12 +833,22 @@ collect_entry_info_pathless(char *entry_name)
         g_current_dev = buf.st_dev;
         if (entryInfo != 0)
         {
-            if (entryInfo->collect.type == 'd')
+            if ((entryInfo->collect.type == 'd') && (depth_allows_entries(0) == TRUE))
             {
                 collect_dir_info(NULL, 0, entry_name, entry_name_len, 0, &buf, -1);
             }
         }
     }
+}
+
+/*
+ * Are the entries of a directory collected by collect_dir_info() with
+ * this 'depth' within --max-depth?
+ */
+static TBool
+depth_allows_entries(uint32_t depth)
+{
+    return ((g_check_max_depth == FALSE) || (depth < g_max_depth)) ? TRUE : FALSE;
 }
 
 /*
@@ -978,7 +989,9 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
 
                                 if (entryInfo != 0)
                                 {
-                                    if (entryInfo->collect.type == 'd')
+                                    /* Don't open directories none of whose entries
+                                     * would be collected (--max-depth) */
+                                    if ((entryInfo->collect.type == 'd') && (depth_allows_entries(depth + 1) == TRUE))
                                     {
                                         collect_dir_info(new_path, new_path_len, direntp->d_name, new_entry_name_len, depth + 1,
                                                          &buf, dirfd(dirp));
@@ -1714,8 +1727,12 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
     void *map_j;
     uint32_t exec_argc;
     /* With --exec, the number of arguments is limited by
-     * '--max-exec-params'; otherwise all equal files are printed */
-    uint32_t max_args = (g_exec_prog != 0) ? g_max_execv_parameters : cnt + 1;
+     * '--max-exec-params'; otherwise all equal files are printed.  With
+     * --partitioned-cmp, the first file (in partition 0) is dropped from
+     * the arguments, so one more fits. */
+    uint32_t max_args = (g_exec_prog != 0)
+                        ? g_max_execv_parameters + ((g_partitioned_compare == TRUE) ? 1 : 0)
+                        : cnt + 1;
 
     ensure_argv_capacity(max_args + 1);
     for (i = 0; i < cnt - 1; ++i)

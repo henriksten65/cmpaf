@@ -170,6 +170,17 @@ head -c 100000 /dev/zero > tst2/chg/2
 
 echo uniq > tst2/lone
 
+# Partition 1 has two copies of a file in partition 0
+mkdir -p tst2/px/p0 tst2/px/p1
+echo px > tst2/px/p0/a
+echo px > tst2/px/p1/b
+echo px > tst2/px/p1/c
+
+# An unreadable directory below the --max-depth limit
+mkdir -p tst2/md/sub
+echo md > tst2/md/a
+echo md > tst2/md/b
+
 # A name with a newline
 mkdir -p tst2/nl
 echo nl > "tst2/nl/a
@@ -404,6 +415,10 @@ check "names starting with '-' in output" \
 1 ./-n
 2 other" "$(cd tst2/dash && run -- -dir -n other)"
 
+check "--exec, partitioned, --max-exec-params 3: program and two files" \
+"[tst2/px/p1/b]
+[tst2/px/p1/c]" "$(run -x "$SHOWARGS" --max-exec-params 3 tst2/px/p0 --partitioned-cmp tst2/px/p1)"
+
 check "--exec of a missing program: one error per group" "4" \
   "$(run_err -x ./no-such-program tst | grep -c 'execvp')"
 
@@ -431,6 +446,10 @@ else
   chmod 000 tst2/urd/sub
   check "unreadable directory: exit status 15" "15" "$(status tst2/urd)"
   chmod 755 tst2/urd/sub
+  chmod 000 tst2/md/sub
+  check "directory beyond --max-depth is not opened" "0" "$(status --max-depth 1 tst2/md)"
+  check "--max-depth 0 opens no directory" "0" "$(status --max-depth 0 tst2/md/sub)"
+  chmod 755 tst2/md/sub
 fi
 
 # LD_PRELOAD helpers: one makes mmap() fail, so the read()-based fallback
