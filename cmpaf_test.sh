@@ -473,6 +473,13 @@ if [ "$(stat -f -c %T "$PERM_DIR" 2>/dev/null)" = tmpfs ] && [ -f cmpaf.c ] &&
   check "unreliable inode numbers: reported" "yes" \
     "$(tst2/cmpaf-fscheck tst "$PERM_DIR/fs/a" 2>&1 >/dev/null | grep -q 'Not supported' && echo yes)"
   check "unreliable inode numbers: other file systems work" "$(run tst)" "$(tst2/cmpaf-fscheck tst 2>/dev/null)"
+  check "--allow-unreliable-fs: runs" \
+"0 $PERM_DIR/fs/a
+1 $PERM_DIR/fs/b" "$(tst2/cmpaf-fscheck --allow-unreliable-fs "$PERM_DIR/fs" 2>/dev/null)"
+  check "--allow-unreliable-fs: exit status 0" "0" \
+    "$(tst2/cmpaf-fscheck --allow-unreliable-fs "$PERM_DIR/fs" >/dev/null 2>&1; echo $?)"
+  check "--allow-unreliable-fs: warns once per file system" "1" \
+    "$(tst2/cmpaf-fscheck --allow-unreliable-fs "$PERM_DIR/fs" "$PERM_DIR/fs/a" 2>&1 >/dev/null | grep -c 'Warning')"
 else
   skip "unreliable inode numbers" "needs a C compiler, cmpaf.c, and a tmpfs temporary directory"
 fi
@@ -773,6 +780,7 @@ if [ -w /dev/full ] ; then
 else
   skip "write error" "no /dev/full"
 fi
+check "--allow-unreliable-fs accepted where nothing is refused" "$(run tst)" "$(run --allow-unreliable-fs tst)"
 check "-s shows the settings given" "yes" \
   "$(run --max-file-size 5 --file-match 'x$' -s | grep -q 'Only file names matching: x\$' && echo yes)"
 

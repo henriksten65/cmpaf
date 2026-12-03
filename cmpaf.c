@@ -197,6 +197,10 @@ static off_t      g_max_file_size = 0;
 
 static TBool      g_span_filesystems = FALSE;
 
+/* --allow-unreliable-fs: warn about, instead of refusing, file systems
+ * listed in UNRELIABLE_INODE_FS */
+static TBool      g_allow_unreliable_fs = FALSE;
+
 static TBool      g_partitioned_compare = FALSE;
 static TBool      g_current_partition = 0;
 
@@ -470,6 +474,10 @@ main(int argc, char *argv[])
         {
             g_span_filesystems = TRUE;
         }
+        else if (strcmp(argv[1], "--allow-unreliable-fs") == 0)
+        {
+            g_allow_unreliable_fs = TRUE;
+        }
         else if (strcmp(argv[1], "--partitioned-cmp") == 0)
         {
             fprintf(stderr, "Found '--partitioned-cmp' without any previous entries; error.\n");
@@ -679,6 +687,14 @@ print_usage_and_exit(const char *progname, int rv)
     printf("        When encountering another filesystem, recurse into it.  Default is\n");
     printf("        to not span filesystems.\n");
     printf("\n");
+    printf("  --allow-unreliable-fs\n");
+    printf("        Run also on file systems whose inode numbers can't tell files apart\n");
+    printf("        (%s), with a warning, instead of refusing.\n",
+           (UNRELIABLE_INODE_FS[0] != '\0') ? UNRELIABLE_INODE_FS : "none in this build");
+    printf("        On them, a file reached by two paths (e.g. 'cmpaf dir dir/sub', or\n");
+    printf("        through a symbolic link given as 'link/') may be reported as its own\n");
+    printf("        duplicate: removing \"copies\" could then remove the only copy.\n");
+    printf("\n");
     printf("  --dont-print-open-error\n");
     printf("        When an error occurs regarding opening of a file or directory,\n");
     printf("        don't print out information about it on stderr.\n");
@@ -745,6 +761,7 @@ print_usage_and_exit(const char *progname, int rv)
     {
         printf("\n  Files on these file system types are refused (exit status %d), as their\n", ERR_UNRELIABLE_FS);
         printf("  inode numbers can't tell files apart: %s\n", UNRELIABLE_INODE_FS);
+        printf("  See --allow-unreliable-fs.\n");
     }
 
 #define xstr(s) str(s)
@@ -790,6 +807,9 @@ print_settings_and_exit(void)
     {
         printf("Don't recurse into encountered (mounted) filesystems\n");
     }
+    printf("File systems refused for unreliable inode numbers: %s%s\n",
+           (UNRELIABLE_INODE_FS[0] != '\0') ? UNRELIABLE_INODE_FS : "none",
+           ((UNRELIABLE_INODE_FS[0] != '\0') && (g_allow_unreliable_fs == TRUE)) ? " (allowed: --allow-unreliable-fs)" : "");
     printf("Size of off_t: %d bytes\n", (int)sizeof(off_t));
     DBGMSG("Default number of entries when allocating a hash table for entries on a new device: %u\n", HASH_DEFAULT_SIZE);
     DBGMSG("Default size when allocating a new memory block for fast-allocating space for our own data: %u\n", MEM_BLOCK_SIZE);
@@ -2419,10 +2439,18 @@ check_inode_reliability(const char *entry_name)
         {
             size_t word_len = strcspn(p, " ");
 
+            if ((word_len == type_len) && (strncmp(p, best_type, word_len) == 0) && (g_allow_unreliable_fs == TRUE))
+            {
+                fprintf(stderr, "cmpaf: Warning: '%s' is on a %s file system, whose inode numbers can't tell\n"
+                        "files apart: a file reached by two paths may be reported as its own duplicate.\n",
+                        real_path, best_type);
+                break;
+            }
             if ((word_len == type_len) && (strncmp(p, best_type, word_len) == 0))
             {
                 fprintf(stderr, "cmpaf: '%s' is on a %s file system, whose inode numbers can't tell files\n"
-                        "apart (the same file could be reported as its own duplicate).  Not supported.\n",
+                        "apart (the same file could be reported as its own duplicate).  Not supported;\n"
+                        "see --allow-unreliable-fs.\n",
                         real_path, best_type);
                 free(best_type);
                 free(real_path);
