@@ -585,6 +585,30 @@ ssize_t read(int fd, void *buf, size_t len)
   return real_read(fd, buf, len);
 }
 EOF
+  cat > tst2/swapfile.c <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+/* Replace ff/b by a FIFO (SWAP=fifo) or a symbolic link to ../other
+ * (SWAP=link) just before cmpaf opens it for comparing */
+int open(const char *p, int f, ...)
+{
+  static int done;
+  int (*real_open)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+  if (!done && strcmp(p, "ff/b") == 0) {
+    done = 1;
+    rename("ff/b", "ff/b.old");
+    if (strcmp(getenv("SWAP"), "link") == 0) { if (symlink("../other", "ff/b") != 0) return -1; }
+    else if (mkfifo("ff/b", 0644) != 0) return -1;
+  }
+  return real_open(p, f);
+}
+int open64(const char *p, int f, ...) { return open(p, f); }
+EOF
   cat > tst2/swapdir.c <<'EOF'
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -610,6 +634,7 @@ EOF
      $CC -shared -fPIC -o tst2/rderr.so tst2/rderr.c -ldl 2>/dev/null &&
      $CC -shared -fPIC -o tst2/rename.so tst2/rename.c -ldl 2>/dev/null &&
      $CC -shared -fPIC -o tst2/readerr.so tst2/readerr.c -ldl 2>/dev/null &&
+     $CC -shared -fPIC -o tst2/swapfile.so tst2/swapfile.c -ldl 2>/dev/null &&
      $CC -o tst2/showfds tst2/showfds.c 2>/dev/null ; then
     shims=yes
   fi
@@ -644,6 +669,21 @@ if [ $shims = yes ] ; then
   rm tst2/rerr/c
   check "read error, -v: its copy has no readable copy" "tst2/rerr/a" "$(run -v tst2/rerr)"
 
+  # A file replaced by a FIFO or a symbolic link before it is compared
+  # ('timeout', if available, so a hang fails the test instead of the run)
+  TIMEOUT=
+  command -v timeout >/dev/null 2>&1 && TIMEOUT="timeout 20"
+  mkdir -p tst2/swap/ff
+  echo swap > tst2/swap/other
+  for kind in fifo link ; do
+    rm -f tst2/swap/ff/a tst2/swap/ff/b tst2/swap/ff/b.old
+    echo swap > tst2/swap/ff/a
+    echo swap > tst2/swap/ff/b
+    RUN_PREFIX="$TIMEOUT env SWAP=$kind LD_PRELOAD=$PWD/tst2/swapfile.so"
+    check "file replaced by a $kind before comparing: skipped, exit status 15" "15" \
+      "$(cd tst2/swap && status ff)"
+  done
+
   RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/shrink.so"
   check "file shrinks while running: no crash, exit status 15" "15" "$(status tst2/chg)"
   head -c 100000 /dev/zero > tst2/chg/2
@@ -675,6 +715,7 @@ else
   skip "directory replaced by a symbolic link" "needs Linux and a C compiler (CC=$CC)"
   skip "readdir() error" "needs Linux and a C compiler (CC=$CC)"
   skip "read error" "needs Linux and a C compiler (CC=$CC)"
+  skip "file replaced by a FIFO or link" "needs Linux and a C compiler (CC=$CC)"
   skip "--exec programs inherit no extra descriptors" "needs Linux and a C compiler (CC=$CC)"
   skip "starting directory renamed while running" "needs Linux and a C compiler (CC=$CC)"
 fi

@@ -247,8 +247,7 @@ main(int argc, char *argv[])
         original_dir = getcwd(NULL, 0);
         if (original_dir == 0)
         {
-            fprintf(stderr, "%s:%d: Couldn't open or get the current directory -- ", __FILE__, __LINE__);
-            perror("getcwd");
+            fprintf(stderr, "%s:%d: Couldn't open or get the current directory -- getcwd: %s\n", __FILE__, __LINE__, strerror(errno));
             release_memory_and_exit(ERR_ORIGINAL_DIR);
         }
     }
@@ -980,8 +979,7 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
                         g_read_error = TRUE;
                         if (g_print_open_error == TRUE)
                         {
-                            fprintf(stderr, "%s:%d: Error: lstat()/lstat64() returned %d on '%s' (path %s) -- ", __FILE__, __LINE__, errno, direntp->d_name, path);
-                            perror("lstat()/lstat64()");
+                            fprintf(stderr, "%s:%d: Error: lstat()/lstat64() returned %d on '%s' (path %s) -- lstat()/lstat64(): %s\n", __FILE__, __LINE__, errno, direntp->d_name, path, strerror(errno));
                         }
                     }
                     else
@@ -1019,8 +1017,7 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
                 g_read_error = TRUE;
                 if (g_print_open_error == TRUE)
                 {
-                    fprintf(stderr, "%s:%d: Error: Couldn't read all of directory '%s' -- ", __FILE__, __LINE__, new_path);
-                    perror("readdir");
+                    fprintf(stderr, "%s:%d: Error: Couldn't read all of directory '%s' -- readdir: %s\n", __FILE__, __LINE__, new_path, strerror(errno));
                 }
             }
             closedir(dirp);
@@ -1032,8 +1029,7 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
              * moved meanwhile) */
             if (fchdir(parent_fd) != 0)
             {
-                fprintf(stderr, "%s:%d: Error: Couldn't return to the parent of '%s' -- ", __FILE__, __LINE__, entry_name);
-                perror("fchdir");
+                fprintf(stderr, "%s:%d: Error: Couldn't return to the parent of '%s' -- fchdir: %s\n", __FILE__, __LINE__, entry_name, strerror(errno));
                 release_memory_and_exit(ERR_CHDIR);
             }
         }
@@ -1688,7 +1684,10 @@ compute_crc32(EntryInfo *ei)
 static int
 open_unchanged(EntryInfo *ei)
 {
-    int fd = open(ei->name, O_RDONLY | O_CLOEXEC);
+    /* O_NOFOLLOW: a symbolic link that replaced the file isn't followed
+     * (symbolic links are never compared).  O_NONBLOCK: opening a FIFO
+     * that replaced the file must not block (it is rejected below) */
+    int fd = open(ei->name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
     hs_stat_s buf;
 
     if (fd == -1)
@@ -1697,8 +1696,7 @@ open_unchanged(EntryInfo *ei)
         g_read_error = TRUE;
         if (g_print_open_error == TRUE)
         {
-            fprintf(stderr, "%s:%d: Error: open failed, errno = %d on %s -- ", __FILE__, __LINE__, errno, ei->name);
-            perror("open");
+            fprintf(stderr, "%s:%d: Error: open failed, errno = %d on %s -- open: %s\n", __FILE__, __LINE__, errno, ei->name, strerror(errno));
         }
     }
     else if ((hs_fstat_fnc(fd, &buf) != 0) || !S_ISREG(buf.st_mode) || (buf.st_size != ei->size))
@@ -1708,6 +1706,16 @@ open_unchanged(EntryInfo *ei)
         fprintf(stderr, "%s:%d: Skipping %s: it changed while cmpaf was running\n", __FILE__, __LINE__, ei->name);
         close(fd);
         fd = -1;
+    }
+    else
+    {
+        /* A regular file: back to normal (blocking) reads */
+        int flags = fcntl(fd, F_GETFL);
+
+        if ((flags != -1) && (flags & O_NONBLOCK))
+        {
+            (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        }
     }
     return fd;
 }
@@ -1925,14 +1933,12 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                         if (child_pid == -1)
                         {
                             g_exec_error = TRUE;
-                            fprintf(stderr, "%s:%d: fork failed -- ", __FILE__, __LINE__);
-                            perror("fork");
+                            fprintf(stderr, "%s:%d: fork failed -- fork: %s\n", __FILE__, __LINE__, strerror(errno));
                         }
                         else if (child_pid == 0)
                         {
                             execvp(argv[0], argv);
-                            fprintf(stderr, "%s:%d: execvp of '%s' failed -- ", __FILE__, __LINE__, argv[0]);
-                            perror("execvp");
+                            fprintf(stderr, "%s:%d: execvp of '%s' failed -- execvp: %s\n", __FILE__, __LINE__, argv[0], strerror(errno));
                             /* Must not return into the parent's code */
                             _exit(127);
                         }
@@ -1947,8 +1953,7 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                             if (wait_rv == -1)
                             {
                                 g_exec_error = TRUE;
-                                fprintf(stderr, "%s:%d: waitpid failed -- ", __FILE__, __LINE__);
-                                perror("waitpid");
+                                fprintf(stderr, "%s:%d: waitpid failed -- waitpid: %s\n", __FILE__, __LINE__, strerror(errno));
                             }
                             else if (WIFEXITED(child_status) && (WEXITSTATUS(child_status) != 0))
                             {
@@ -2244,12 +2249,12 @@ file_size_readable(off_t size)
     {
         if (size >= exp_tbl[i].exp)
         {
-            sprintf(buf, "%.2f %s (%llu B)", (double)size / (double)exp_tbl[i].exp, exp_tbl[i].txt, (unsigned long long)size);
+            snprintf(buf, sizeof buf, "%.2f %s (%llu B)", (double)size / (double)exp_tbl[i].exp, exp_tbl[i].txt, (unsigned long long)size);
 
             return buf;
         }
     }
-    sprintf(buf, "%llu B", (unsigned long long)size);
+    snprintf(buf, sizeof buf, "%llu B", (unsigned long long)size);
 
     return buf;
 }
@@ -2278,8 +2283,7 @@ return_to_original_dir(void)
 {
     if ((original_dir_fd != -1) ? (fchdir(original_dir_fd) != 0) : (chdir(original_dir) != 0))
     {
-        fprintf(stderr, "%s:%d: Error: Couldn't return to the starting directory -- ", __FILE__, __LINE__);
-        perror("chdir");
+        fprintf(stderr, "%s:%d: Error: Couldn't return to the starting directory -- chdir: %s\n", __FILE__, __LINE__, strerror(errno));
         release_memory_and_exit(ERR_CHDIR);
     }
 }
