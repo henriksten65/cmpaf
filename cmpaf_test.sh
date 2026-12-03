@@ -156,6 +156,10 @@ SHOWARGS
 chmod +x tst2/showargs
 SHOWARGS=$PWD/tst2/showargs
 
+# Kills itself
+printf '#!/bin/sh\nkill -TERM $$\n' > tst2/killself
+chmod +x tst2/killself
+
 echo symlinked > tst2/sl/target
 ln -s target tst2/sl/link
 
@@ -393,14 +397,25 @@ tst/a/c_f1 tst/c/c_f1
 tst/a/a_f1 tst/b/a_f1 tst/c/a_f1
 tst/a/a_f2 tst/b/a_f2" "$(run -x echo tst)"
 
-check "--exec, --max-exec-params 3" \
+check "--exec, more equal files than --max-exec-params: stops before that group" \
 "tst/b/b_f1 tst/c/b_f1
-tst/a/c_f1 tst/c/c_f1
-tst/a/a_f1 tst/b/a_f1
-tst/a/a_f2 tst/b/a_f2" "$(run -x echo --max-exec-params 3 tst)"
+tst/a/c_f1 tst/c/c_f1" "$(run -x echo --max-exec-params 3 tst)"
 
-check "--exec, --max-exec-params 10 on 250 files" "9" \
-  "$(run -x echo --max-exec-params 10 tst2/many | wc -w | tr -d ' ')"
+check "--exec, more equal files than --max-exec-params: exit status 22" "22" \
+  "$(status -x echo --max-exec-params 3 tst)"
+
+check "--exec, more equal files than --max-exec-params: reported" "yes" \
+  "$(run_err -x echo --max-exec-params 10 tst2/many | grep -q 'max-exec-params' && echo yes)"
+
+check "--exec, equal files exactly fill --max-exec-params" "0" \
+  "$(status -x true --max-exec-params 4 tst)"
+
+check "--exec, program succeeds: exit status 0" "0" "$(status -x true tst)"
+check "--exec, program fails: exit status 21" "21" "$(status -x false tst)"
+check "--exec, program fails: all groups still handled" "4" \
+  "$(run_err -x false tst | grep -c 'exited with status')"
+check "--exec, program killed by a signal: exit status 21" "21" "$(status -x "$PWD/tst2/killself" tst)"
+check "--exec, program can't be started: exit status 21" "21" "$(status -x ./no-such-program tst)"
 
 check "--exec, partitioned" \
 "tst/c/b_f1

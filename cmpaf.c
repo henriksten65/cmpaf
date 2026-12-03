@@ -70,6 +70,8 @@
 #define ERR_CHDIR           18
 #define ERR_UNKNOWN_OPTION  19
 #define ERR_WRITE           20 /* Exit status: output couldn't be written */
+#define ERR_EXEC_FAILED     21 /* Exit status: an --exec program failed */
+#define ERR_TOO_MANY_EQUAL  22 /* More equal files than --max-exec-params */
 /* #define ERR_FILE_MATCH_CNT   9 */
 
 #if CYGWIN == 1
@@ -162,6 +164,10 @@ static TBool      g_print_summary = FALSE;
 /* Some file or directory couldn't be read (or changed while running);
  * makes the exit status ERR_READ_FILE */
 static TBool      g_read_error = FALSE;
+
+/* An --exec program failed (couldn't be started, exited with non-zero
+ * status or was killed); makes the exit status ERR_EXEC_FAILED */
+static TBool      g_exec_error = FALSE;
 
 static uint32_t   g_total_files = 0;
 static uint32_t   g_total_dirs = 0;
@@ -545,6 +551,10 @@ main(int argc, char *argv[])
     {
         rv = ERR_READ_FILE;
     }
+    if (g_exec_error == TRUE)
+    {
+        rv = ERR_EXEC_FAILED;
+    }
     if ((fflush(stdout) != 0) || ferror(stdout))
     {
         /* E.g. a full disk: the list of files is incomplete */
@@ -694,12 +704,14 @@ print_usage_and_exit(const char *progname, int rv)
     printf("  prefixed with a 'h'.\n\n");
     printf("  By default, the flag '--min-file-size 1' will be set.\n\n");
     printf("  Exit status is 0 on success, %d if some file or directory couldn't be\n", ERR_READ_FILE);
-    printf("  read (also with --dont-print-open-error), %d if the output couldn't be\n", ERR_WRITE);
-    printf("  written, or another non-zero value for errors that stop cmpaf, such as\n");
-    printf("  bad options.\n\n");
-    printf("  When using -x (--exec), if there are more equal files than '--max-exec-params',\n");
-    printf("  the additional file names will be silently not appended to the generated\n");
-    printf("  command line.\n\n");
+    printf("  read (also with --dont-print-open-error), %d if an --exec program failed\n", ERR_EXEC_FAILED);
+    printf("  (couldn't be started, exited with non-zero status or was killed), %d if\n", ERR_WRITE);
+    printf("  the output couldn't be written (with several of these, the last one\n");
+    printf("  listed), %d (see below), or another non-zero value for errors that stop\n", ERR_TOO_MANY_EQUAL);
+    printf("  cmpaf, such as bad options.\n\n");
+    printf("  When using -x (--exec), if there are more equal files than '--max-exec-params'\n");
+    printf("  allows, cmpaf stops with exit status %d, without calling 'progname' for that\n", ERR_TOO_MANY_EQUAL);
+    printf("  group.  Groups handled before it have already been passed to 'progname'.\n\n");
     printf("  Without '--exec progname', cmpaf will list each equal-contents filegroup with\n");
     printf("  an index starting at 0.  Intended for manual removal of superfluous files.\n\n");
     printf("  Intended --partitioned-cmp usage:\n");
@@ -1820,6 +1832,27 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                                         g_argv[exec_argc] = entries[j]->name;
                                         ++exec_argc;
                                     }
+                                    else
+                                    {
+                                        /* Only with --exec (otherwise there is room
+                                         * for all files): don't run the program on
+                                         * part of a group */
+                                        fprintf(stderr, "cmpaf: More files equal to %s than '--max-exec-params' (%u) allows; "
+                                                "'%s' not run for them.  Stopping.\n",
+                                                entries[i]->name, g_max_execv_parameters, g_exec_prog);
+                                        if (map_j != MAP_FAILED)
+                                        {
+                                            munmap(map_j, entries[j]->size);
+                                        }
+                                        close(fd_j);
+                                        if (map_i != MAP_FAILED)
+                                        {
+                                            munmap(map_i, entries[i]->size);
+                                        }
+                                        close(fd_i);
+                                        fflush(stdout);
+                                        release_memory_and_exit(ERR_TOO_MANY_EQUAL);
+                                    }
                                 }
                             }
 
@@ -1889,6 +1922,7 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                         child_pid = fork();
                         if (child_pid == -1)
                         {
+                            g_exec_error = TRUE;
                             fprintf(stderr, "%s:%d: fork failed -- ", __FILE__, __LINE__);
                             perror("fork");
                         }
@@ -1902,14 +1936,29 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                         }
                         else
                         {
-                            while (waitpid(child_pid, &child_status, 0) == -1)
+                            pid_t wait_rv;
+
+                            while (((wait_rv = waitpid(child_pid, &child_status, 0)) == -1) && (errno == EINTR))
                             {
-                                if (errno != EINTR)
-                                {
-                                    fprintf(stderr, "%s:%d: waitpid failed -- ", __FILE__, __LINE__);
-                                    perror("waitpid");
-                                    break;
-                                }
+                                /* Interrupted; wait again */
+                            }
+                            if (wait_rv == -1)
+                            {
+                                g_exec_error = TRUE;
+                                fprintf(stderr, "%s:%d: waitpid failed -- ", __FILE__, __LINE__);
+                                perror("waitpid");
+                            }
+                            else if (WIFEXITED(child_status) && (WEXITSTATUS(child_status) != 0))
+                            {
+                                /* Also when it couldn't be started (127,
+                                 * reported by the child above) */
+                                g_exec_error = TRUE;
+                                fprintf(stderr, "cmpaf: '%s' exited with status %d\n", g_exec_prog, WEXITSTATUS(child_status));
+                            }
+                            else if (WIFSIGNALED(child_status))
+                            {
+                                g_exec_error = TRUE;
+                                fprintf(stderr, "cmpaf: '%s' was killed by signal %d\n", g_exec_prog, WTERMSIG(child_status));
                             }
                         }
                     }

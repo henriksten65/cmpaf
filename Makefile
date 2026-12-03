@@ -37,3 +37,14 @@ clean:
 
 test:
 	echo NOW = $(NOW)
+
+# Run the test suite, and the random-tree test if python3 is available
+run_tests:	$(OBJ)/cmpaf
+	CMPAF=$(OBJ)/cmpaf ./cmpaf_test.sh
+	@if command -v python3 >/dev/null 2>&1 ; then \
+	  python3 ./cmpaf_fuzz.py --cmpaf $(OBJ)/cmpaf ; \
+	else \
+	  echo "python3 not found: random-tree test (cmpaf_fuzz.py) skipped" ; \
+	fi
+
+.PHONY:	all clean test run_tests
