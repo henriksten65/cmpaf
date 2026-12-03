@@ -143,6 +143,8 @@ echo space > "tst2/sp ace/f 2"
 echo symlinked > tst2/sl/target
 ln -s target tst2/sl/link
 
+mkdir -p tst2/urd/sub
+echo unreadable > tst2/urd/sub/f
 echo unreadable > tst2/ur/1
 echo unreadable > tst2/ur/2
 echo unreadable > tst2/ur/3
@@ -336,13 +338,22 @@ check "--exec of a missing program: no output" "" "$(run -x ./no-such-program ts
 if [ "$(id -u)" = 0 ] ; then
   skip "unreadable file" "running as root"
   skip "unreadable file, -v" "running as root"
+  skip "unreadable file/directory: exit status" "running as root"
 else
   chmod 000 tst2/ur/1
   check "unreadable file" \
 "0 tst2/ur/2
 1 tst2/ur/3" "$(run tst2/ur)"
   check "unreadable file, -v" "" "$(run -v tst2/ur)"
+  check "unreadable file: exit status 15" "15" "$(status tst2/ur)"
+  check "unreadable file, --dont-print-open-error: exit status 15" "15" \
+    "$(status --dont-print-open-error tst2/ur)"
+  check "unreadable file, --dont-print-open-error: no message" "" \
+    "$(run_err --dont-print-open-error tst2/ur)"
   chmod 644 tst2/ur/1
+  chmod 000 tst2/urd/sub
+  check "unreadable directory: exit status 15" "15" "$(status tst2/urd)"
+  chmod 755 tst2/urd/sub
 fi
 
 # LD_PRELOAD helpers: one makes mmap() fail, so the read()-based fallback
@@ -415,7 +426,7 @@ if [ $shims = yes ] ; then
 1 tst2/size/e2" "$(run --min-file-size 0 --max-file-size 0 tst2/size)"
 
   RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/shrink.so"
-  check "file shrinks while running: no crash" "0" "$(status tst2/chg)"
+  check "file shrinks while running: no crash, exit status 15" "15" "$(status tst2/chg)"
   head -c 100000 /dev/zero > tst2/chg/2
   check "file shrinks while running: reported" "yes" \
     "$(run_err tst2/chg | grep -q 'changed while' && echo yes)"
@@ -433,6 +444,12 @@ fi
 # Command line errors (exit status)
 
 check "--help exits with 0" "0" "$(status --help)"
+check "successful run exits with 0" "0" "$(status tst)"
+check "missing argument file: exit status 15" "15" "$(status tst tst2/no-such-file)"
+check "--print-summary: not implemented warning" "yes" \
+  "$(run_err --print-summary tst | grep -q 'not implemented yet' && echo yes)"
+check "--print-summary: output unchanged" "$(run tst)" "$(run --print-summary tst)"
+check "--print-summary: exit status 0" "0" "$(status --print-summary tst)"
 check "unknown option" "19" "$(status --no-such-option)"
 check "--max-depth without argument" "1" "$(status --max-depth)"
 check "--max-depth not a number" "1" "$(status --max-depth x tst)"

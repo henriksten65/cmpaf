@@ -64,7 +64,7 @@
 #define ERR_OUT_OF_MEMORY_4 12
 #define ERR_OUT_OF_MEMORY_5 13
 #define ERR_OUT_OF_MEMORY_6 14
-#define ERR_READ_FILE       15
+#define ERR_READ_FILE       15 /* Exit status: some files couldn't be read */
 #define ERR_PARTITIONED_CMP 16
 #define ERR_OUT_OF_MEMORY_7 17
 #define ERR_CHDIR           18
@@ -157,6 +157,10 @@ static TBool      g_print_open_error = TRUE;
 static TBool      g_print_comments = FALSE;
 
 static TBool      g_print_summary = FALSE;
+
+/* Some file or directory couldn't be read (or changed while running);
+ * makes the exit status ERR_READ_FILE */
+static TBool      g_read_error = FALSE;
 
 static uint32_t   g_total_files = 0;
 static uint32_t   g_total_dirs = 0;
@@ -426,6 +430,7 @@ main(int argc, char *argv[])
         else if (strcmp(argv[1], "--print-summary") == 0)
         {
             g_print_summary = TRUE;
+            fprintf(stderr, "Warning: '--print-summary' is not implemented yet; ignored.\n");
         }
         else if (strcmp(argv[1], "--span-fs") == 0)
         {
@@ -539,6 +544,10 @@ main(int argc, char *argv[])
     }
     compare_entries();
     release_memory();
+    if (g_read_error == TRUE)
+    {
+        rv = ERR_READ_FILE;
+    }
 
     return rv;
 }
@@ -673,6 +682,9 @@ print_usage_and_exit(const char *progname, int rv)
     printf("  all other will be ignored.  With --print-entries, they will be printed,\n");
     printf("  prefixed with a 'h'.\n\n");
     printf("  By default, the flag '--min-file-size 1' will be set.\n\n");
+    printf("  Exit status is 0 on success, %d if some file or directory couldn't be\n", ERR_READ_FILE);
+    printf("  read (also with --dont-print-open-error), or another non-zero value for\n");
+    printf("  errors that stop cmpaf, such as bad options.\n\n");
     printf("  When using -x (--exec), if there are more equal files than '--max-exec-params',\n");
     printf("  the additional file names will be silently not appended to the generated\n");
     printf("  command line.\n\n");
@@ -774,6 +786,7 @@ collect_entry_info_pathless(char *entry_name)
     }
     if (hs_lstat(entry_name, &buf) != 0)
     {
+        g_read_error = TRUE;
         if (g_print_open_error == TRUE)
         {
             fprintf(stderr, "%s:%d: Error: lstat()/lstat64() returned %d on '%s'\n", __FILE__, __LINE__, errno, entry_name);
@@ -851,6 +864,7 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
 
     if (dir_fd == -1)
     {
+        g_read_error = TRUE;
         if (g_print_open_error == TRUE)
         {
             fprintf(stderr, "%s:%d: Error: Couldn't open directory '%s', errno = %d\n", __FILE__, __LINE__, entry_name, errno);
@@ -858,11 +872,13 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
     }
     else if ((hs_fstat_fnc(dir_fd, &opened) != 0) || (same_directory(&opened, expected) == FALSE))
     {
+        g_read_error = TRUE;
         fprintf(stderr, "%s:%d: Skipping directory '%s': it changed while cmpaf was running\n", __FILE__, __LINE__, entry_name);
         close(dir_fd);
     }
     else if (fchdir(dir_fd) != 0)
     {
+        g_read_error = TRUE;
         if (g_print_open_error == TRUE)
         {
             fprintf(stderr, "%s:%d: Error: Couldn't chdir to '%s', errno = %d\n", __FILE__, __LINE__, entry_name, errno);
@@ -875,6 +891,7 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
 
         if (dirp == 0)
         {
+            g_read_error = TRUE;
             if (g_print_open_error == TRUE)
             {
                 fprintf(stderr, "%s:%d: Error: Couldn't open directory '%s/%s'\n", __FILE__, __LINE__, path, entry_name);
@@ -924,6 +941,7 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
 
                     if (hs_lstat(direntp->d_name, &buf) != 0)
                     {
+                        g_read_error = TRUE;
                         if (g_print_open_error == TRUE)
                         {
                             fprintf(stderr, "%s:%d: Error: lstat()/lstat64() returned %d on '%s' (path %s) -- ", __FILE__, __LINE__, errno, direntp->d_name, path);
@@ -1641,6 +1659,7 @@ open_unchanged(EntryInfo *ei)
     if (fd == -1)
     {
         ei->compare.unreadable = TRUE;
+        g_read_error = TRUE;
         if (g_print_open_error == TRUE)
         {
             fprintf(stderr, "%s:%d: Error: open failed, errno = %d on %s -- ", __FILE__, __LINE__, errno, ei->name);
@@ -1650,6 +1669,7 @@ open_unchanged(EntryInfo *ei)
     else if ((hs_fstat_fnc(fd, &buf) != 0) || !S_ISREG(buf.st_mode) || (buf.st_size != ei->size))
     {
         ei->compare.unreadable = TRUE;
+        g_read_error = TRUE;
         fprintf(stderr, "%s:%d: Skipping %s: it changed while cmpaf was running\n", __FILE__, __LINE__, ei->name);
         close(fd);
         fd = -1;
@@ -1911,6 +1931,7 @@ compare_file_contents(int fd_i, int fd_j, EntryInfo *entry_i, EntryInfo *entry_j
      * have stopped anywhere in the file */
     if ((lseek(fd_i, 0, SEEK_SET) == (off_t)-1) || (lseek(fd_j, 0, SEEK_SET) == (off_t)-1))
     {
+        g_read_error = TRUE;
         fprintf(stderr, "%s:%d: Couldn't seek in %s or %s -- ", __FILE__, __LINE__, entry_i->name, entry_j->name);
         perror("lseek");
         return FALSE;
@@ -1922,6 +1943,7 @@ compare_file_contents(int fd_i, int fd_j, EntryInfo *entry_i, EntryInfo *entry_j
         bytes_actually_read = read(fd_i, membuf_i, bytes_to_read);
         if (bytes_actually_read != bytes_to_read)
         {
+            g_read_error = TRUE;
             fprintf(stderr, "%s:%d: At position %lu, tried to read %lu bytes, read %lu of file %s\n",
                     __FILE__, __LINE__, (unsigned long)bytes_read_total, (unsigned long)bytes_to_read,
                     (unsigned long)bytes_actually_read, entry_i->name);
@@ -1931,6 +1953,7 @@ compare_file_contents(int fd_i, int fd_j, EntryInfo *entry_i, EntryInfo *entry_j
         bytes_actually_read = read(fd_j, membuf_j, bytes_to_read);
         if (bytes_actually_read != bytes_to_read)
         {
+            g_read_error = TRUE;
             fprintf(stderr, "%s:%d: At position %lu, tried to read %lu bytes, read %lu of file %s\n",
                     __FILE__, __LINE__, (unsigned long)bytes_read_total, (unsigned long)bytes_to_read,
                     (unsigned long)bytes_actually_read, entry_j->name);
@@ -2357,6 +2380,7 @@ crc32_fd(uint32_t crc, int fd, size_t size, const char *name)
         if (n <= 0)
         {
             /* The full comparison later decides; just use what we got */
+            g_read_error = TRUE;
             fprintf(stderr, "%s:%d: For crc32, tried to read %lu bytes, read %lu of file %s\n",
                     __FILE__, __LINE__, (unsigned long)size, (unsigned long)total, name);
             break;
