@@ -623,7 +623,9 @@ print_usage_and_exit(const char *progname, int rv)
     printf("        Print program settings and exit\n");
     printf("\n");
     printf("  -m | --max-depth n\n");
-    printf("        Recurse at most n directory levels.  Default is unlimited\n");
+    printf("        Collect entries at most n levels below each directory argument\n");
+    printf("        (1: only the entries of the directory itself; 0: none).  Default is\n");
+    printf("        unlimited\n");
     printf("\n");
     printf("  -x | --exec progname\n");
     printf("        For each group of files with equal contents, call progname with the\n");
@@ -649,15 +651,15 @@ print_usage_and_exit(const char *progname, int rv)
     printf("\n");
     printf("  --min-file-size n\n");
     printf("        File size has to be at least n (inclusive) for the file to be\n");
-    printf("        taken inte account\n");
+    printf("        taken into account\n");
     printf("\n");
     printf("  --max-file-size n\n");
     printf("        File size has to be at most n (inclusive) for the file to be\n");
-    printf("        taken inte account\n");
+    printf("        taken into account\n");
     printf("\n");
     printf("  --file-match regex\n");
     printf("        Only file names (no path involved) matching 'regex' are taken\n");
-    printf("        inte account.\n");
+    printf("        into account.\n");
     printf("\n");
     printf("  --span-fs\n");
     printf("        When encountering another filesystem, recurse into it.  Default is\n");
@@ -697,7 +699,9 @@ print_usage_and_exit(const char *progname, int rv)
     printf("  --print-entries go through stderr instead of stdout.\n\n");
     printf("  To remove all but the first file of each group, also for names with\n");
     printf("  newlines (GNU grep and sed):\n");
-    printf("    cmpaf -0 dir | grep -zv '^0 ' | sed -z 's/^[0-9]* //' | xargs -0 rm -i\n\n");
+    printf("    cmpaf -0 dir | grep -zv '^0 ' | sed -z 's/^[0-9]* //' | xargs -0 -o rm -i\n");
+    printf("  (xargs -o lets 'rm -i' ask on the terminal; without it, 'rm -i' reads\n");
+    printf("  its answers from /dev/null and removes nothing.)\n\n");
     printf("  Multiple hard links will only use the first one encountered for comparisons;\n");
     printf("  all other will be ignored.  With --print-entries, they will be printed,\n");
     printf("  prefixed with a 'h'.\n\n");
@@ -720,7 +724,7 @@ print_usage_and_exit(const char *progname, int rv)
     printf("  within entry_2 u v w ....  This flag partitions into two \"comparison spaces\",\n");
     printf("  so to speak.  A usage could be:\n");
     printf("    cmpaf --null master_a master_b --partitioned-cmp working_folder \\\n");
-    printf("    | xargs -0 rm -i\n");
+    printf("    | xargs -0 -o rm -i\n");
     printf("  which will remove all files from 'working_folder' that have been copied into one\n");
     printf("  of the master folders.  Beware; comparison is based on contents, not name.\n");
 #if CYGWIN == 1
