@@ -154,6 +154,12 @@ head -c 100000 /dev/zero > tst2/chg/2
 
 echo uniq > tst2/lone
 
+# A name with a newline
+mkdir -p tst2/nl
+echo nl > "tst2/nl/a
+b"
+echo nl > tst2/nl/c
+
 # Names starting with '-'
 echo dash > tst2/dash/-n
 echo dash > tst2/dash/other
@@ -292,6 +298,18 @@ tst/b/a_f1" "$(run tst/c --partitioned-cmp tst)"
 check "partitioned with -0" \
 "tst/c/b_f1|tst/c/c_f1|tst/c/a_f1|" \
   "$(run -0 tst/a tst/b --partitioned-cmp tst/c | tr '\0' '|')"
+
+check "-0 keeps group indexes" \
+"0 tst/b/b_f1|1 tst/c/b_f1|0 tst/a/c_f1|1 tst/c/c_f1|0 tst/a/a_f1|1 tst/b/a_f1|2 tst/c/a_f1|0 tst/a/a_f2|1 tst/b/a_f2|" \
+  "$(run -0 tst | tr '\0' '|')"
+
+check "-0 with a newline in a name" \
+"0 tst2/nl/a
+b|1 tst2/nl/c|" "$(run -0 tst2/nl | tr '\0' '|')"
+
+check "-0: records without index 0, as for removing copies" \
+"tst/c/b_f1|tst/c/c_f1|tst/b/a_f1|tst/c/a_f1|tst/b/a_f2|" \
+  "$(run -0 tst | tr '\0\n' '\n\0' | grep -v '^0 ' | sed 's/^[0-9]* //' | tr '\n\0' '|\n')"
 
 check "-v with -0" \
 "tst/a/a_f3|tst/c/c_f2|tst/b/b_f2|" "$(run -v -0 tst | tr '\0' '|')"
@@ -463,9 +481,7 @@ check "--partitioned-cmp before any entry" "16" "$(status --partitioned-cmp tst)
 check "-- ends options" "$(run tst)" "$(run -- tst)"
 check "-s shows the settings given" "yes" \
   "$(run --max-file-size 5 --file-match 'x$' -s | grep -q 'Only file names matching: x\$' && echo yes)"
-check "-0 without --partitioned-cmp is refused" "20" "$(status -0 tst)"
-check "-0 without --partitioned-cmp prints nothing" "" "$(run -0 tst | tr '\0' '|')"
-check "-0 with --partitioned-cmp is allowed" "0" "$(status -0 tst/a --partitioned-cmp tst/c)"
+
 
 # ------------------------------------------------------------------------
 

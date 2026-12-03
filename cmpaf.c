@@ -69,7 +69,6 @@
 #define ERR_OUT_OF_MEMORY_7 17
 #define ERR_CHDIR           18
 #define ERR_UNKNOWN_OPTION  19
-#define ERR_NULL_OUTPUT     20
 /* #define ERR_FILE_MATCH_CNT   9 */
 
 #if CYGWIN == 1
@@ -467,28 +466,6 @@ main(int argc, char *argv[])
         fprintf(stderr, "'--invert-match' can't be combined with '--exec'\n");
         release_memory_and_exit(ERR_EXEC_PROG);
     }
-    if ((g_trailing_null == TRUE) && (g_invert == FALSE))
-    {
-        /* Without --partitioned-cmp, every file of each group is
-         * printed, the first one included, and -0 drops the group
-         * indexes.  'cmpaf -0 dir | xargs -0 rm' would then remove all
-         * copies.  Only allow -0 where that can't happen. */
-        TBool partitioned = FALSE;
-        int i;
-
-        for (i = 1; i < argc; ++i)
-        {
-            if (strcmp(argv[i], "--partitioned-cmp") == 0)
-            {
-                partitioned = TRUE;
-            }
-        }
-        if (partitioned == FALSE)
-        {
-            fprintf(stderr, "'--null' requires '--partitioned-cmp' (or '--invert-match')\n");
-            release_memory_and_exit(ERR_NULL_OUTPUT);
-        }
-    }
     argc -= (optind - 1);
     argv += (optind - 1);
     if (argc == 1)
@@ -661,11 +638,11 @@ print_usage_and_exit(const char *progname, int rv)
     printf("        partition 1 that has a match in partition 0.\n");
     printf("\n");
     printf("  -0 | --null\n");
-    printf("        In conjunction with --partitioned-cmp (or -v) and no -x (--exec), will output\n");
-    printf("        the filenames with a trailing NULL character.  Usable with 'xargs -0 ...'.\n");
-    printf("        See the comments below for an explanation.  Refused without\n");
-    printf("        --partitioned-cmp or -v, as all files of each equal group (originals\n");
-    printf("        included) would be printed without group indexes.\n");
+    printf("        End each output record with a NUL character instead of a newline,\n");
+    printf("        for file names that contain newlines.  With --partitioned-cmp or -v\n");
+    printf("        the records are plain file names, usable with 'xargs -0 ...'.  Otherwise\n");
+    printf("        they keep the group index (\"0 dir/a\"), as each group includes the\n");
+    printf("        file to keep.  See the comments below.\n");
     printf("\n");
     printf("  --\n");
     printf("        Marks the end of arguments.  Useful if first file or directory\n");
@@ -678,6 +655,9 @@ print_usage_and_exit(const char *progname, int rv)
     printf("  setting one will unset the others.\n\n");
     printf("  Setting -0 (--null) will make --print-comments, --print-progress and\n");
     printf("  --print-entries go through stderr instead of stdout.\n\n");
+    printf("  To remove all but the first file of each group, also for names with\n");
+    printf("  newlines (GNU grep and sed):\n");
+    printf("    cmpaf -0 dir | grep -zv '^0 ' | sed -z 's/^[0-9]* //' | xargs -0 rm -i\n\n");
     printf("  Multiple hard links will only use the first one encountered for comparisons;\n");
     printf("  all other will be ignored.  With --print-entries, they will be printed,\n");
     printf("  prefixed with a 'h'.\n\n");
@@ -1819,26 +1799,23 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                         uint32_t i0;
                         uint32_t start_idx = g_partitioned_compare ? 2 : 1;
 
-                        if (g_trailing_null)
+                        /* With -0, records end with NUL instead of newline */
+                        char term = g_trailing_null ? '\0' : '\n';
+
+                        for (i0 = start_idx; i0 < exec_argc; ++i0)
                         {
-                            for (i0 = start_idx; i0 < exec_argc; ++i0)
+                            if (g_partitioned_compare)
                             {
-                                printf("%s%c", g_argv[i0], '\0');
+                                /* Only partition 1 files: all of them can go */
+                                printf("%s%c", g_argv[i0], term);
                             }
-                        }
-                        else
-                        {
-                            /* Default handling */
-                            for (i0 = start_idx; i0 < exec_argc; ++i0)
+                            else
                             {
-                                if (g_partitioned_compare)
-                                {
-                                    printf("%s\n", g_argv[i0]);
-                                }
-                                else
-                                {
-                                    printf("%u %s\n", i0 - 1, g_argv[i0]);
-                                }
+                                /* Keep the group indexes, also with -0: the
+                                 * output must not be usable as a plain list
+                                 * of files to remove (it includes the first
+                                 * file of each group) */
+                                printf("%u %s%c", i0 - 1, g_argv[i0], term);
                             }
                         }
                     }
