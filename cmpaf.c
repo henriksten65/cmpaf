@@ -34,6 +34,7 @@
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <regex.h>
+#include <limits.h>
 
 #include "cmpaf.h"
 
@@ -67,14 +68,17 @@
 #define ERR_PARTITIONED_CMP 16
 #define ERR_OUT_OF_MEMORY_7 17
 #define ERR_CHDIR           18
+#define ERR_UNKNOWN_OPTION  19
 /* #define ERR_FILE_MATCH_CNT   9 */
 
 #if CYGWIN == 1
 typedef struct stat hs_stat_s;
 #define hs_stat_fnc lstat
+#define hs_fstat_fnc fstat
 #else
 typedef struct stat64 hs_stat_s;
 #define hs_stat_fnc lstat64
+#define hs_fstat_fnc fstat64
 #endif
 
 /* Maximum number of filename arguments to send to the command-line
@@ -84,6 +88,12 @@ static uint32_t g_max_execv_parameters = 200;
 /* Default number of entries when allocating a new hash table for each
  * new device found */
 #define HASH_DEFAULT_SIZE 100000
+
+/* Upper limit for '--max-exec-params' (keeps the argument array size sane) */
+#define MAX_EXEC_PARAMS_LIMIT 1000000
+
+/* Largest value of an off_t (signed, any width) */
+#define OFF_T_MAX_ULL ((unsigned long long)((((off_t)1 << (sizeof(off_t) * 8 - 2)) - 1) * 2 + 1))
 
 /* Default size when allocating a new memory block for fast-allocating
  * space for our own data */
@@ -181,7 +191,8 @@ static uint32_t   g_dummy_ino_nr = 0;
 
 static void release_memory_and_exit(int rv);
 static void release_memory(void);
-static void print_usage_and_exit(const char *progname);
+static void print_usage_and_exit(const char *progname, int rv);
+static TBool parse_unsigned(const char *s, unsigned long long max, unsigned long long *value);
 static void print_settings_and_exit(void);
 /* static char *hs_get_current_dir_name(void); */
 static void mem_init(void);
@@ -203,7 +214,6 @@ main(int argc, char *argv[])
 {
     int rv = 0;
     const char *progname = argv[0];
-    char *p;
     TBool end_of_args = FALSE;
 
     g_print_info_fd = stdout;
@@ -223,7 +233,7 @@ main(int argc, char *argv[])
             (strcmp(argv[1], "-?") == 0) ||
             (strcmp(argv[1], "--help") == 0))
         {
-            print_usage_and_exit(progname);
+            print_usage_and_exit(progname, ERR_USAGE);
         }
         else if ((strcmp(argv[1], "-s") == 0) ||
                  (strcmp(argv[1], "--settings") == 0) ||
@@ -236,12 +246,14 @@ main(int argc, char *argv[])
         {
             if (argc > 2)
             {
-                g_max_depth = strtoul(argv[2], &p, 10);
-                if (*p != '\0')
+                unsigned long long value;
+
+                if (parse_unsigned(argv[2], UINT32_MAX, &value) == FALSE)
                 {
                     fprintf(stderr, "Expected an unsigned integer to '--max-depth', got: %s\n", argv[2]);
                     release_memory_and_exit(ERR_MAX_DEPTH);
                 }
+                g_max_depth = value;
                 g_check_max_depth = TRUE;
                 --argc;
                 ++argv;
@@ -271,7 +283,15 @@ main(int argc, char *argv[])
         {
             if (argc > 2)
             {
-                int regcomp_rv = regcomp(&g_file_match_regex, argv[2], REG_EXTENDED | REG_NOSUB);
+                int regcomp_rv;
+
+                if (g_check_file_match == TRUE)
+                {
+                    /* Only the last '--file-match' is used */
+                    regfree(&g_file_match_regex);
+                    g_check_file_match = FALSE;
+                }
+                regcomp_rv = regcomp(&g_file_match_regex, argv[2], REG_EXTENDED | REG_NOSUB);
 
                 if (regcomp_rv != 0)
                 {
@@ -304,12 +324,14 @@ main(int argc, char *argv[])
         {
             if (argc > 2)
             {
-                g_max_execv_parameters = strtoul(argv[2], &p, 10);
-                if (*p != '\0')
+                unsigned long long value;
+
+                if (parse_unsigned(argv[2], MAX_EXEC_PARAMS_LIMIT, &value) == FALSE)
                 {
                     fprintf(stderr, "Expected an unsigned integer to '--max-exec-params', got: %s\n", argv[2]);
                     release_memory_and_exit(ERR_MAX_EXEC_PARAMS);
                 }
+                g_max_execv_parameters = value;
                 if (g_max_execv_parameters < 3)
                 {
                     /* Program name plus at least two equal files */
@@ -329,12 +351,14 @@ main(int argc, char *argv[])
         {
             if (argc > 2)
             {
-                g_min_file_size = strtoul(argv[2], &p, 10);
-                if (*p != '\0')
+                unsigned long long value;
+
+                if (parse_unsigned(argv[2], OFF_T_MAX_ULL, &value) == FALSE)
                 {
                     fprintf(stderr, "Expected an unsigned integer to '--min-file-size', got: %s\n", argv[2]);
                     release_memory_and_exit(ERR_MIN_FILE_SIZE);
                 }
+                g_min_file_size = value;
                 g_check_min_file_size = TRUE;
                 --argc;
                 ++argv;
@@ -349,12 +373,14 @@ main(int argc, char *argv[])
         {
             if (argc > 2)
             {
-                g_max_file_size = strtoul(argv[2], &p, 10);
-                if (*p != '\0')
+                unsigned long long value;
+
+                if (parse_unsigned(argv[2], OFF_T_MAX_ULL, &value) == FALSE)
                 {
                     fprintf(stderr, "Expected an unsigned integer to '--max-file-size', got: %s\n", argv[2]);
                     release_memory_and_exit(ERR_MAX_FILE_SIZE);
                 }
+                g_max_file_size = value;
                 g_check_max_file_size = TRUE;
                 --argc;
                 ++argv;
@@ -419,7 +445,7 @@ main(int argc, char *argv[])
         else
         {
             fprintf(stderr, "Unknown option: %s\n", argv[1]);
-            print_usage_and_exit(progname);
+            print_usage_and_exit(progname, ERR_UNKNOWN_OPTION);
         }
         --argc;
         ++argv;
@@ -534,7 +560,7 @@ release_memory(void)
 }
 
 static void
-print_usage_and_exit(const char *progname)
+print_usage_and_exit(const char *progname, int rv)
 {
     printf("Usage: %s [ options ] [ files ... | dirs ... ]\n", progname);
     printf("\n");
@@ -646,7 +672,7 @@ print_usage_and_exit(const char *progname)
 #define str(s) #s
 
     printf("\n  Compiled at %s\n", xstr(NOW));
-    release_memory_and_exit(ERR_USAGE);
+    release_memory_and_exit(rv);
 }
 
 static void
@@ -717,7 +743,14 @@ collect_entry_info_pathless(char *entry_name)
     else
     {
         uint32_t entry_name_len = strlen(entry_name);
-        EntryInfo *entryInfo = add_to_collection(NULL, entry_name, &buf);
+        EntryInfo *entryInfo;
+
+        if (!S_ISREG(buf.st_mode) && !S_ISDIR(buf.st_mode))
+        {
+            fprintf(stderr, "Skipping '%s': not a regular file or directory%s\n", entry_name,
+                    S_ISLNK(buf.st_mode) ? " (symbolic links are not followed)" : "");
+        }
+        entryInfo = add_to_collection(NULL, entry_name, &buf);
 
         g_current_dev = buf.st_dev;
         if (entryInfo != 0)
@@ -906,6 +939,8 @@ add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
                     fprintf(g_print_info_fd, "h%c %s/%s\n", type, path, entry_name);
                 }
             }
+            /* Already collected: don't collect (or recurse into) it again */
+            ei = 0;
         }
         else
         {
@@ -991,7 +1026,7 @@ add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
                     }
                     if (((g_total_files + g_total_dirs) & 0xFF) == 0)
                     {
-                        fprintf(g_print_info_fd, "# f %u / d %u", g_total_files, g_total_dirs);
+                        fprintf(g_print_info_fd, "# f %u / d %u\n", g_total_files, g_total_dirs);
                     }
                 }
                 if ((h->used > h->max_fill) && (h->size < INT32_MAX))
@@ -1045,8 +1080,19 @@ get_hash_table(dev_t dev)
             uint32_t i;
 
             hashInfo = (HashTableRoot *)malloc(sizeof(HashTableRoot));
+            if (hashInfo == 0)
+            {
+                fprintf(stderr, "%s:%d: Couldn't allocate a hash table\n", __FILE__, __LINE__);
+                release_memory_and_exit(ERR_OUT_OF_MEMORY_4);
+            }
             hashInfo->size = HASH_DEFAULT_SIZE;
             hashInfo->entries = (EntryInfo **)malloc(hashInfo->size * sizeof (EntryInfo *));
+            if (hashInfo->entries == 0)
+            {
+                free(hashInfo);
+                fprintf(stderr, "%s:%d: Couldn't allocate room for %u hash entries\n", __FILE__, __LINE__, (uint32_t)HASH_DEFAULT_SIZE);
+                release_memory_and_exit(ERR_OUT_OF_MEMORY_4);
+            }
             for (i = 0; i < hashInfo->size; ++i)
             {
                 hashInfo->entries[i] = 0;
@@ -1305,6 +1351,8 @@ compare_entries_path_name(const EntryInfo *ei1, const EntryInfo *ei2)
 static char *file_size_readable(off_t size);
 static void compute_crc32(EntryInfo *ei);
 static void compare_actual_files(EntryInfo **entries, uint32_t cnt);
+static int open_unchanged(EntryInfo *ei);
+static void *map_whole_file(int fd, off_t size);
 
 /*
  * Requires cnt to be > 0.
@@ -1437,14 +1485,10 @@ compute_crc32(EntryInfo *ei)
         /* Empty file (only with '--min-file-size 0'); mmap() can't map 0 bytes */
         return;
     }
-    fd = open(ei->name, O_RDONLY);
+    fd = open_unchanged(ei);
     if (fd == -1)
     {
-        ei->compare.unreadable = TRUE;
-        if (g_print_open_error == TRUE)
-        {
-            fprintf(stderr, "%s:%d: Error: Couldn't open '%s' for reading\n", __FILE__, __LINE__, ei->name);
-        }
+        /* Error already reported */
     }
     else
     {
@@ -1461,6 +1505,55 @@ compute_crc32(EntryInfo *ei)
         }
         close(fd);
     }
+}
+
+/*
+ * Open a file for comparison.  Fails (returns -1, marks the entry
+ * unreadable and reports why) if it can't be opened or if its size
+ * changed since it was collected: comparing a file that changes under
+ * us gives wrong results, and accessing a mapping past the end of a
+ * file that shrank kills the program with SIGBUS.
+ */
+static int
+open_unchanged(EntryInfo *ei)
+{
+    int fd = open(ei->name, O_RDONLY);
+    hs_stat_s buf;
+
+    if (fd == -1)
+    {
+        ei->compare.unreadable = TRUE;
+        if (g_print_open_error == TRUE)
+        {
+            fprintf(stderr, "%s:%d: Error: open failed, errno = %d on %s -- ", __FILE__, __LINE__, errno, ei->name);
+            perror("open");
+        }
+    }
+    else if ((hs_fstat_fnc(fd, &buf) != 0) || !S_ISREG(buf.st_mode) || (buf.st_size != ei->size))
+    {
+        ei->compare.unreadable = TRUE;
+        fprintf(stderr, "%s:%d: Skipping %s: it changed while cmpaf was running\n", __FILE__, __LINE__, ei->name);
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+/*
+ * Map a whole file, or return MAP_FAILED (so the caller reads it
+ * instead) when that isn't possible: empty files, and files larger than
+ * the address space (mmap()'s length is a size_t; on 32-bit systems a
+ * larger off_t would be silently truncated, comparing only part of the
+ * files).
+ */
+static void *
+map_whole_file(int fd, off_t size)
+{
+    if ((size <= 0) || ((unsigned long long)size > (unsigned long long)SIZE_MAX))
+    {
+        return MAP_FAILED;
+    }
+    return mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, fd, 0);
 }
 
 static void
@@ -1493,19 +1586,14 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
             g_argv[1] = entries[i]->name;
             exec_argc = 2;
 
-            fd_i = open(entries[i]->name, O_RDONLY);
+            fd_i = open_unchanged(entries[i]);
             if (fd_i == -1)
             {
-                entries[i]->compare.unreadable = TRUE;
-                if (g_print_open_error == TRUE)
-                {
-                    fprintf(stderr, "%s:%d: Error: open failed, errno = %d on %s -- ", __FILE__, __LINE__, errno, entries[i]->name);
-                    perror("open");
-                }
+                /* Error already reported */
             }
             else
             {
-                map_i = mmap(NULL, entries[i]->size, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, fd_i, 0);
+                map_i = map_whole_file(fd_i, entries[i]->size);
                 for (j = i + 1; j < cnt; ++j)
                 {
                     DBGMSG("E %d %s\n  %d %s>\n", (int)entries[i]->partition, entries[i]->name, (int)entries[j]->partition, entries[j]->name);
@@ -1523,15 +1611,10 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                         DBGMSG("G comparing\n");
                         /* Now we have a entries[j] to compare with; make sure entries[i] is open for comparison */
                         DBGMSG("entries[%d]->name = \"%s\"\n", j, entries[j]->name);
-                        fd_j = open(entries[j]->name, O_RDONLY);
+                        fd_j = open_unchanged(entries[j]);
                         if (fd_j == -1)
                         {
-                            entries[j]->compare.unreadable = TRUE;
-                            if (g_print_open_error == TRUE)
-                            {
-                                fprintf(stderr, "%s:%d: Error: open failed, errno = %d on %s vs %s -- ", __FILE__, __LINE__, errno, entries[j]->name, entries[i]->name);
-                                perror("open");
-                            }
+                            /* Error already reported */
                         }
                         else
                         {
@@ -1541,7 +1624,7 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                             map_j = MAP_FAILED;
                             if (map_i != MAP_FAILED)
                             {
-                                map_j = mmap(NULL, entries[j]->size, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, fd_j, 0);
+                                map_j = map_whole_file(fd_j, entries[j]->size);
                             }
 
                             if ((map_i != MAP_FAILED) && (map_j != MAP_FAILED))
@@ -1917,7 +2000,7 @@ file_size_readable(off_t size)
     }
     for (i = start_idx; i > 0; --i)
     {
-        if (size > exp_tbl[i].exp)
+        if (size >= exp_tbl[i].exp)
         {
             sprintf(buf, "%.2f %s (%llu B)", (double)size / (double)exp_tbl[i].exp, exp_tbl[i].txt, (unsigned long long)size);
 
@@ -1927,6 +2010,25 @@ file_size_readable(off_t size)
     sprintf(buf, "%llu B", (unsigned long long)size);
 
     return buf;
+}
+
+/*
+ * Parse a decimal unsigned number: no sign, no empty string, nothing
+ * after the digits, and at most 'max'.
+ */
+static TBool
+parse_unsigned(const char *s, unsigned long long max, unsigned long long *value)
+{
+    char *end;
+
+    if ((s[0] < '0') || (s[0] > '9'))
+    {
+        return FALSE;
+    }
+    errno = 0;
+    *value = strtoull(s, &end, 10);
+
+    return ((*end == '\0') && (errno == 0) && (*value <= max)) ? TRUE : FALSE;
 }
 
 static void

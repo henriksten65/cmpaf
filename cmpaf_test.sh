@@ -1,9 +1,75 @@
 #!/bin/sh
+#
+# Tests for cmpaf.  Run from the source directory:
+#
+#     ./cmpaf_test.sh                      # tests ./cmpaf
+#     CMPAF=/path/to/cmpaf ./cmpaf_test.sh
+#
+# Test data is created in tst/ and tst2/.  Exits with status 0 when all
+# tests pass.  A few tests need a C compiler (for LD_PRELOAD helpers, on
+# Linux) or a non-root user; they are skipped otherwise.
 
-# The program to test; override with e.g. "CMPAF=/path/to/cmpaf ./cmpaf_test.sh"
 CMPAF=${CMPAF:-./cmpaf}
+CC=${CC:-cc}
 
-rm -rf tst
+passed=0
+failed=0
+skipped=0
+
+# Prefix for running cmpaf, e.g. "env LD_PRELOAD=..."; empty by default
+RUN_PREFIX=
+
+# run <cmpaf arguments...>: stdout of cmpaf, stderr discarded
+run () {
+  $RUN_PREFIX "$CMPAF" "$@" 2>/dev/null
+}
+
+# run_err <cmpaf arguments...>: stderr of cmpaf, stdout discarded
+run_err () {
+  $RUN_PREFIX "$CMPAF" "$@" 2>&1 >/dev/null
+}
+
+# status <cmpaf arguments...>: exit status of cmpaf
+status () {
+  $RUN_PREFIX "$CMPAF" "$@" >/dev/null 2>&1
+  echo $?
+}
+
+# check <name> <expected> <actual>
+check () {
+  printf "Test %s ... " "$1"
+  if [ "$2" = "$3" ] ; then
+    echo "ok."
+    passed=$((passed + 1))
+  else
+    echo "FAILED"
+    echo "  expected:"
+    printf '%s\n' "$2" | sed 's/^/    | /'
+    echo "  got:"
+    printf '%s\n' "$3" | sed 's/^/    | /'
+    failed=$((failed + 1))
+  fi
+}
+
+skip () {
+  echo "Test $1 ... skipped ($2)"
+  skipped=$((skipped + 1))
+}
+
+# run_test <number> <description> <cmpaf arguments...>
+# Compares stdout with tst_results/cmpaf_<number>.expected
+run_test () {
+  nr=$1
+  desc=$2
+  shift 2
+  run "$@" > tst_results/cmpaf_$nr.out
+  check "$nr ($desc)" "$(cat tst_results/cmpaf_$nr.expected)" "$(cat tst_results/cmpaf_$nr.out)"
+}
+
+# ------------------------------------------------------------------------
+# Test data
+
+rm -rf tst tst2
 mkdir -p tst/a tst/b tst/c tst_results
 
 echo "content a1" > tst/a/a_f1
@@ -24,26 +90,306 @@ cp tst/b/b_f1 tst/c/
 
 cp tst/c/c_f1 tst/a/
 
-failed=0
+mkdir -p tst2/size tst2/depth/x/y tst2/hl tst2/crc tst2/big tst2/many \
+         "tst2/sp ace" tst2/sl tst2/ur tst2/chg
 
-# run_test <number> <description> <cmpaf arguments...>
-run_test () {
-  nr=$1
-  shift
-  printf "Test %s (%s) ... " "$nr" "$1"
-  shift
-  "$CMPAF" "$@" > tst_results/cmpaf_$nr.out
-  if cmp --quiet tst_results/cmpaf_$nr.out tst_results/cmpaf_$nr.expected ; then
-    echo "ok."
-  else
-    echo "failed; look at tst_results/cmpaf_$nr.*"
-    failed=1
-  fi
-}
+# Pairs of equal files of sizes 0, 1, 5 and 10
+: > tst2/size/e1
+: > tst2/size/e2
+printf 'a' > tst2/size/s1a
+printf 'a' > tst2/size/s1b
+printf '12345' > tst2/size/s5a
+printf '12345' > tst2/size/s5b
+printf '1234567890' > tst2/size/s10a
+printf '1234567890' > tst2/size/s10b
+
+# Equal files at depth 1, 2 and 3
+echo same > tst2/depth/f0
+echo same > tst2/depth/x/f1
+echo same > tst2/depth/x/y/f2
+
+# Two names for the same file
+echo hardlink > tst2/hl/1
+ln tst2/hl/1 tst2/hl/2
+
+# Same size and same first 8 kB (same CRC), different contents:
+# a == c, b differs in the middle, d differs in the last byte
+head -c 20000 /dev/zero > tst2/crc/a
+cp tst2/crc/a tst2/crc/c
+{ head -c 15000 /dev/zero; printf X; head -c 4999 /dev/zero; } > tst2/crc/b
+{ head -c 19999 /dev/zero; printf X; } > tst2/crc/d
+
+# Larger than the 1 MiB compare buffer: a == b, c differs in the last byte
+head -c 3000000 /dev/zero > tst2/big/a
+cp tst2/big/a tst2/big/b
+{ head -c 2999999 /dev/zero; printf X; } > tst2/big/c
+
+# 250 equal files (more than the default --max-exec-params)
+i=1
+while [ $i -le 250 ] ; do
+  echo many > tst2/many/$i
+  i=$((i + 1))
+done
+
+echo space > "tst2/sp ace/f 1"
+echo space > "tst2/sp ace/f 2"
+
+echo symlinked > tst2/sl/target
+ln -s target tst2/sl/link
+
+echo unreadable > tst2/ur/1
+echo unreadable > tst2/ur/2
+echo unreadable > tst2/ur/3
+
+head -c 100000 /dev/zero > tst2/chg/1
+head -c 100000 /dev/zero > tst2/chg/2
+
+echo uniq > tst2/lone
+
+# ------------------------------------------------------------------------
+# Basic output (expected output in tst_results/)
 
 run_test 1 "equal files" tst
 run_test 2 "partitioned" tst/a tst/b --partitioned-cmp tst/c
 run_test 3 "invert" -v tst
 run_test 4 "invert, partitioned" -v tst/a tst/b --partitioned-cmp tst/c
 
-exit $failed
+# ------------------------------------------------------------------------
+# File selection
+
+check "default skips empty files" \
+"0 tst2/size/s1a
+1 tst2/size/s1b
+0 tst2/size/s5a
+1 tst2/size/s5b
+0 tst2/size/s10a
+1 tst2/size/s10b" "$(run tst2/size)"
+
+check "--min-file-size 0" \
+"0 tst2/size/e1
+1 tst2/size/e2
+0 tst2/size/s1a
+1 tst2/size/s1b
+0 tst2/size/s5a
+1 tst2/size/s5b
+0 tst2/size/s10a
+1 tst2/size/s10b" "$(run --min-file-size 0 tst2/size)"
+
+check "--min-file-size/--max-file-size" \
+"0 tst2/size/s5a
+1 tst2/size/s5b" "$(run --min-file-size 2 --max-file-size 9 tst2/size)"
+
+check "--file-match" \
+"0 tst2/size/s1a
+1 tst2/size/s1b
+0 tst2/size/s5a
+1 tst2/size/s5b" "$(run --file-match '^s(1|5)[ab]$' tst2/size)"
+
+check "--file-match, last one counts" \
+"0 tst2/size/s5a
+1 tst2/size/s5b" "$(run --file-match '^s1' --file-match '^s5' tst2/size)"
+
+check "-v ignores files excluded by --file-match" \
+"tst2/size/s1a
+tst2/size/s5a
+tst2/size/s10a" "$(run -v --file-match 'a$' tst2/size)"
+
+check "--max-depth 1" "" "$(run --max-depth 1 tst2/depth)"
+
+check "--max-depth 2" \
+"0 tst2/depth/f0
+1 tst2/depth/x/f1" "$(run --max-depth 2 tst2/depth)"
+
+check "unlimited depth" \
+"0 tst2/depth/f0
+1 tst2/depth/x/f1
+2 tst2/depth/x/y/f2" "$(run tst2/depth)"
+
+check "directory with trailing slash" "$(run tst2/depth)" "$(run tst2/depth/)"
+
+check "files as arguments" \
+"0 tst/a/a_f1
+1 tst/b/a_f1" "$(run tst/a/a_f1 tst/b/a_f1 tst/a/a_f2)"
+
+check "same directory twice" "$(run tst)" "$(run tst tst)"
+check "nested arguments" "$(run tst)" "$(run tst tst/a tst/c/a_f1)"
+
+check "hard links are one file" "" "$(run tst2/hl)"
+check "hard links with -v" "1" "$(run -v tst2/hl | wc -l | tr -d ' ')"
+check "hard links with -p" "1" "$(run -p tst2/hl | grep -c '^hf ')"
+
+check "symbolic links are not followed" "" "$(run tst2/sl)"
+check "symbolic link argument is reported" "yes" \
+  "$(run_err tst2/sl/link | grep -q 'Skipping' && echo yes)"
+
+check "names with spaces" \
+"0 tst2/sp ace/f 1
+1 tst2/sp ace/f 2" "$(run 'tst2/sp ace')"
+
+# ------------------------------------------------------------------------
+# Comparison
+
+check "same CRC, different contents" \
+"0 tst2/crc/a
+1 tst2/crc/c" "$(run tst2/crc)"
+
+check "same CRC, different contents, -v" \
+"tst2/crc/b
+tst2/crc/d" "$(run -v tst2/crc)"
+
+check "files larger than the compare buffer" \
+"0 tst2/big/a
+1 tst2/big/b" "$(run tst2/big)"
+
+check "files larger than the compare buffer, -v" "tst2/big/c" "$(run -v tst2/big)"
+
+check "group larger than --max-exec-params is printed in full" "250" \
+  "$(run tst2/many | wc -l | tr -d ' ')"
+
+check "-v with a file argument and two-file groups" \
+"tst2/lone
+tst/a/a_f3
+tst/a/a_f2" "$(run -v tst2/lone tst/a tst/b/a_f1 tst/c/c_f1)"
+
+# ------------------------------------------------------------------------
+# --partitioned-cmp
+
+check "partitioned, partitions overlap" "" "$(run tst --partitioned-cmp tst/c)"
+
+check "partitioned, reversed" \
+"tst/b/b_f1
+tst/a/c_f1
+tst/a/a_f1
+tst/b/a_f1" "$(run tst/c --partitioned-cmp tst)"
+
+check "partitioned with -0" \
+"tst/c/b_f1|tst/c/c_f1|tst/c/a_f1|" \
+  "$(run -0 tst/a tst/b --partitioned-cmp tst/c | tr '\0' '|')"
+
+check "-v with -0" \
+"tst/a/a_f3|tst/c/c_f2|tst/b/b_f2|" "$(run -v -0 tst | tr '\0' '|')"
+
+# ------------------------------------------------------------------------
+# --exec
+
+check "--exec" \
+"tst/b/b_f1 tst/c/b_f1
+tst/a/c_f1 tst/c/c_f1
+tst/a/a_f1 tst/b/a_f1 tst/c/a_f1
+tst/a/a_f2 tst/b/a_f2" "$(run -x echo tst)"
+
+check "--exec, --max-exec-params 3" \
+"tst/b/b_f1 tst/c/b_f1
+tst/a/c_f1 tst/c/c_f1
+tst/a/a_f1 tst/b/a_f1
+tst/a/a_f2 tst/b/a_f2" "$(run -x echo --max-exec-params 3 tst)"
+
+check "--exec, --max-exec-params 10 on 250 files" "9" \
+  "$(run -x echo --max-exec-params 10 tst2/many | wc -w | tr -d ' ')"
+
+check "--exec, partitioned" \
+"tst/c/b_f1
+tst/c/c_f1
+tst/c/a_f1" "$(run -x echo tst/a tst/b --partitioned-cmp tst/c)"
+
+check "--exec of a missing program: one error per group" "4" \
+  "$(run_err -x ./no-such-program tst | grep -c 'execvp')"
+
+check "--exec of a missing program: no output" "" "$(run -x ./no-such-program tst)"
+
+# ------------------------------------------------------------------------
+# Unreadable and changing files
+
+if [ "$(id -u)" = 0 ] ; then
+  skip "unreadable file" "running as root"
+  skip "unreadable file, -v" "running as root"
+else
+  chmod 000 tst2/ur/1
+  check "unreadable file" \
+"0 tst2/ur/2
+1 tst2/ur/3" "$(run tst2/ur)"
+  check "unreadable file, -v" "" "$(run -v tst2/ur)"
+  chmod 644 tst2/ur/1
+fi
+
+# LD_PRELOAD helpers: one makes mmap() fail, so the read()-based fallback
+# code is used; one truncates a file after it has been collected
+shims=no
+if [ "$(uname -s)" = Linux ] ; then
+  cat > tst2/nommap.c <<'EOF'
+#define _GNU_SOURCE
+#include <sys/mman.h>
+#include <errno.h>
+void *mmap64(void *a, size_t l, int p, int f, int fd, off_t o)
+{ (void)a; (void)l; (void)p; (void)f; (void)fd; (void)o; errno = ENODEV; return MAP_FAILED; }
+void *mmap(void *a, size_t l, int p, int f, int fd, off_t o)
+{ return mmap64(a, l, p, f, fd, o); }
+EOF
+  cat > tst2/shrink.c <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <string.h>
+#include <unistd.h>
+/* Truncate tst2/chg/2 when it is first opened (cmpaf only opens files to compare them) */
+int open(const char *p, int f, ...)
+{
+  static int done;
+  int (*real_open)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+  if (!done && strcmp(p, "tst2/chg/2") == 0) { done = 1; if (truncate(p, 10) != 0) return -1; }
+  return real_open(p, f);
+}
+int open64(const char *p, int f, ...) { return open(p, f); }
+EOF
+  if $CC -shared -fPIC -o tst2/nommap.so tst2/nommap.c 2>/dev/null &&
+     $CC -shared -fPIC -o tst2/shrink.so tst2/shrink.c -ldl 2>/dev/null ; then
+    shims=yes
+  fi
+fi
+
+if [ $shims = yes ] ; then
+  RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/nommap.so"
+  check "without mmap: equal files" "$(cat tst_results/cmpaf_1.expected)" "$(run tst)"
+  check "without mmap: -v" "$(cat tst_results/cmpaf_3.expected)" "$(run -v tst)"
+  check "without mmap: same CRC, different contents" \
+"0 tst2/crc/a
+1 tst2/crc/c" "$(run tst2/crc)"
+  check "without mmap: larger than the compare buffer" \
+"0 tst2/big/a
+1 tst2/big/b" "$(run tst2/big)"
+  check "without mmap: larger than the compare buffer, -v" "tst2/big/c" "$(run -v tst2/big)"
+  check "without mmap: empty files" \
+"0 tst2/size/e1
+1 tst2/size/e2" "$(run --min-file-size 0 --max-file-size 0 tst2/size)"
+
+  RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/shrink.so"
+  check "file shrinks while running: no crash" "0" "$(status tst2/chg)"
+  head -c 100000 /dev/zero > tst2/chg/2
+  check "file shrinks while running: reported" "yes" \
+    "$(run_err tst2/chg | grep -q 'changed while' && echo yes)"
+  RUN_PREFIX=
+else
+  skip "without mmap" "needs Linux and a C compiler (CC=$CC)"
+  skip "file shrinks while running" "needs Linux and a C compiler (CC=$CC)"
+fi
+
+# ------------------------------------------------------------------------
+# Command line errors (exit status)
+
+check "--help exits with 0" "0" "$(status --help)"
+check "unknown option" "19" "$(status --no-such-option)"
+check "--max-depth without argument" "1" "$(status --max-depth)"
+check "--max-depth not a number" "1" "$(status --max-depth x tst)"
+check "--min-file-size empty" "5" "$(status --min-file-size '' tst)"
+check "--min-file-size negative" "5" "$(status --min-file-size -1 tst)"
+check "--max-file-size trailing garbage" "6" "$(status --max-file-size 12k tst)"
+check "--max-exec-params too small" "2" "$(status --max-exec-params 2 tst)"
+check "--file-match bad regex" "7" "$(status --file-match '(' tst)"
+check "-v with --exec" "3" "$(status -v -x echo tst)"
+check "--partitioned-cmp before any entry" "16" "$(status --partitioned-cmp tst)"
+check "-- ends options" "$(run tst)" "$(run -- tst)"
+
+# ------------------------------------------------------------------------
+
+echo
+echo "$passed passed, $failed failed, $skipped skipped."
+[ $failed -eq 0 ]
