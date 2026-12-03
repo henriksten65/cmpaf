@@ -8,13 +8,15 @@ cmpaf's output with a simple reference implementation.
 The trees have few distinct file contents, sizes around the 8 kB CRC
 window, hard links, symbolic links, empty files, and names with spaces,
 newlines and leading '-'.  Checked: equal groups, -v, --partitioned-cmp
-and --partitioned-cmp -v, all with -0 so any name can be parsed.
+and --partitioned-cmp -v, all with -0 so any name can be parsed, with
+random --max-depth, --min-file-size, --max-file-size and --file-match.
 Exits with status 0 when cmpaf agrees with the reference on all trees.
 """
 
 import argparse
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -62,15 +64,58 @@ def make_tree(rng, root):
     return dirs
 
 
-def regular_files(top):
-    """{inode: content} of the regular files below 'top' (not following symlinks)"""
+class Filter:
+    """Random --max-depth, --min-file-size, --max-file-size and --file-match"""
+
+    PATTERNS = ["^f", " ", "[0-9]$", "^-", "a|x", "\n"]
+
+    def __init__(self, rng):
+        self.max_depth = rng.choice([None, None, 1, 2, 3])
+        self.min_size = rng.choice([0, 1, 1, 2, 8192])
+        self.max_size = rng.choice([None, None, 100, 8192, 9000])
+        self.pattern = rng.choice([None, None] + self.PATTERNS)
+
+    @classmethod
+    def defaults(cls):
+        """cmpaf's defaults: only --min-file-size 1"""
+        flt = cls(random.Random(0))
+        flt.max_depth, flt.min_size, flt.max_size, flt.pattern = None, 1, None, None
+        return flt
+
+    def args(self):
+        a = ["--min-file-size", str(self.min_size)]
+        if self.max_depth is not None:
+            a += ["--max-depth", str(self.max_depth)]
+        if self.max_size is not None:
+            a += ["--max-file-size", str(self.max_size)]
+        if self.pattern is not None:
+            a += ["--file-match", self.pattern]
+        return a
+
+    def wants(self, name, depth, size):
+        if self.max_depth is not None and depth > self.max_depth:
+            return False
+        if size < self.min_size or (self.max_size is not None and size > self.max_size):
+            return False
+        return self.pattern is None or re.search(self.pattern, name) is not None
+
+
+def regular_files(top, flt):
+    """
+    {inode: content} of the regular files below 'top' (not following
+    symlinks) that cmpaf collects: an inode is collected if any of its
+    names passes the filter (depth counted from 'top')
+    """
     res = {}
     for dp, _, fn in os.walk(top):
+        depth = 1 if dp == top else len(os.path.relpath(dp, top).split(os.sep)) + 1
         for n in fn:
             p = os.path.join(dp, n)
             if not os.path.islink(p):
-                with open(p, "rb") as f:
-                    res.setdefault(os.lstat(p).st_ino, f.read())
+                st = os.lstat(p)
+                if flt.wants(n, depth, st.st_size):
+                    with open(p, "rb") as f:
+                        res.setdefault(st.st_ino, f.read())
     return res
 
 
@@ -90,14 +135,13 @@ class Checker:
     def ino(self, name):
         return os.lstat(os.path.join(self.workdir, name)).st_ino
 
-    def check_plain(self, root, min_size):
+    def check_plain(self, root, flt):
         by_content = {}
-        for i, c in regular_files(os.path.join(self.workdir, root)).items():
-            if len(c) >= min_size:
-                by_content.setdefault(c, set()).add(i)
+        for i, c in regular_files(os.path.join(self.workdir, root), flt).items():
+            by_content.setdefault(c, set()).add(i)
         exp_groups = sorted(sorted(g) for g in by_content.values() if len(g) > 1)
         exp_unique = sorted(next(iter(g)) for g in by_content.values() if len(g) == 1)
-        args = ["--min-file-size", str(min_size), "--", root]
+        args = flt.args() + ["--", root]
         groups = []
         for rec in self.run(args):
             idx, name = rec.split(" ", 1)
@@ -109,7 +153,7 @@ class Checker:
         got_unique = sorted(self.ino(n) for n in self.run(["-v"] + args))
         assert got_unique == exp_unique, ("-v", got_unique, exp_unique)
 
-    def check_partitioned(self, rng, root, dirs):
+    def check_partitioned(self, rng, root, dirs, flt):
         top = [os.path.relpath(d, self.workdir) for d in dirs if os.path.dirname(d) == os.path.join(self.workdir, root)]
         if len(top) < 2:
             return
@@ -118,16 +162,16 @@ class Checker:
         p0, p1 = top[:k], top[k:]
         f0 = {}
         for d in p0:
-            f0.update(regular_files(os.path.join(self.workdir, d)))
+            f0.update(regular_files(os.path.join(self.workdir, d), flt))
         f1 = {}
         for d in p1:
-            for i, c in regular_files(os.path.join(self.workdir, d)).items():
+            for i, c in regular_files(os.path.join(self.workdir, d), flt).items():
                 if i not in f0:
                     f1[i] = c
-        c0 = {c for c in f0.values() if c}
-        exp = sorted(i for i, c in f1.items() if c and c in c0)
-        exp_v = sorted(i for i, c in f1.items() if c and c not in c0)
-        args = ["--"] + p0 + ["--partitioned-cmp"] + p1
+        c0 = set(f0.values())
+        exp = sorted(i for i, c in f1.items() if c in c0)
+        exp_v = sorted(i for i, c in f1.items() if c not in c0)
+        args = flt.args() + ["--"] + p0 + ["--partitioned-cmp"] + p1
         got = sorted(self.ino(n) for n in self.run(args))
         assert got == exp, ("partitioned", args, got, exp)
         got_v = sorted(self.ino(n) for n in self.run(["-v"] + args))
@@ -149,9 +193,11 @@ def main():
         rng = random.Random(seed)
         dirs = make_tree(rng, os.path.join(workdir, root))
         try:
-            checker.check_plain(root, 1)
-            checker.check_plain(root, 0)
-            checker.check_partitioned(rng, root, dirs)
+            checker.check_plain(root, Filter.defaults())
+            for _ in range(3):
+                flt = Filter(rng)
+                checker.check_plain(root, flt)
+                checker.check_partitioned(rng, root, dirs, flt)
         except AssertionError as e:
             print("Tree %d FAILED (rerun with --seed %d --trees 1; tree left in %s):\n  %s"
                   % (seed, seed, os.path.join(workdir, root), e))

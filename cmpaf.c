@@ -232,9 +232,9 @@ main(int argc, char *argv[])
      * work any more (renamed while running) or at all (getcwd() fails
      * for deleted or very deep directories) */
 #ifdef O_PATH
-    original_dir_fd = open(".", O_PATH | O_DIRECTORY);
+    original_dir_fd = open(".", O_PATH | O_DIRECTORY | O_CLOEXEC);
 #else
-    original_dir_fd = open(".", O_RDONLY | O_DIRECTORY);
+    original_dir_fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 #endif
     if (original_dir_fd == -1)
     {
@@ -537,7 +537,7 @@ main(int argc, char *argv[])
     return_to_original_dir();
     if (g_print_progress == TRUE)
     {
-        fprintf(g_print_info_fd, "f %u / d %u   \n", g_total_files, g_total_dirs);
+        fprintf(g_print_info_fd, "# f %u / d %u\n", g_total_files, g_total_dirs);
     }
     compare_entries();
     release_memory();
@@ -871,7 +871,7 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
                  const hs_stat_s *expected, int parent_fd)
 {
     /* Don't follow a symbolic link that replaced the directory after lstat() */
-    int dir_fd = open(entry_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    int dir_fd = open(entry_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     hs_stat_s opened;
 
     if (dir_fd == -1)
@@ -1662,7 +1662,7 @@ compute_crc32(EntryInfo *ei)
 static int
 open_unchanged(EntryInfo *ei)
 {
-    int fd = open(ei->name, O_RDONLY);
+    int fd = open(ei->name, O_RDONLY | O_CLOEXEC);
     hs_stat_s buf;
 
     if (fd == -1)

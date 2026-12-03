@@ -498,6 +498,19 @@ int open(const char *p, int f, ...)
 }
 int open64(const char *p, int f, ...) { return open(p, f); }
 EOF
+  cat > tst2/showfds.c <<'EOF'
+#include <fcntl.h>
+#include <stdio.h>
+/* Prints the open file descriptors above 2, or "none" */
+int main(void)
+{
+  int fd, any = 0;
+  for (fd = 3; fd < 1024; ++fd)
+    if (fcntl(fd, F_GETFD) != -1) { printf("%s%d", any ? " " : "", fd); any = 1; }
+  printf("%s\n", any ? "" : "none");
+  return 0;
+}
+EOF
   cat > tst2/swapdir.c <<'EOF'
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -521,7 +534,8 @@ EOF
      $CC -shared -fPIC -o tst2/shrink.so tst2/shrink.c -ldl 2>/dev/null &&
      $CC -shared -fPIC -o tst2/swapdir.so tst2/swapdir.c -ldl 2>/dev/null &&
      $CC -shared -fPIC -o tst2/rderr.so tst2/rderr.c -ldl 2>/dev/null &&
-     $CC -shared -fPIC -o tst2/rename.so tst2/rename.c -ldl 2>/dev/null ; then
+     $CC -shared -fPIC -o tst2/rename.so tst2/rename.c -ldl 2>/dev/null &&
+     $CC -o tst2/showfds tst2/showfds.c 2>/dev/null ; then
     shims=yes
   fi
 fi
@@ -550,6 +564,10 @@ if [ $shims = yes ] ; then
   RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/swapdir.so"
   check "directory replaced by a symbolic link is not followed" "" "$(run tst2/race)"
 
+  RUN_PREFIX=
+  check "--exec programs inherit no extra descriptors" "none" \
+    "$(run -x "$PWD/tst2/showfds" tst/a/a_f1 tst/b/a_f1)"
+
   RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/rderr.so"
   check "readdir() error: exit status 15" "15" "$(status tst)"
   check "readdir() error: reported" "yes" "$(run_err tst | grep -q 'read all of directory' && echo yes)"
@@ -567,6 +585,7 @@ else
   skip "file shrinks while running" "needs Linux and a C compiler (CC=$CC)"
   skip "directory replaced by a symbolic link" "needs Linux and a C compiler (CC=$CC)"
   skip "readdir() error" "needs Linux and a C compiler (CC=$CC)"
+  skip "--exec programs inherit no extra descriptors" "needs Linux and a C compiler (CC=$CC)"
   skip "starting directory renamed while running" "needs Linux and a C compiler (CC=$CC)"
 fi
 
@@ -591,6 +610,8 @@ check "--file-match bad regex" "7" "$(status --file-match '(' tst)"
 check "-v with --exec" "3" "$(status -v -x echo tst)"
 check "--partitioned-cmp before any entry" "16" "$(status --partitioned-cmp tst)"
 check "-- ends options" "$(run tst)" "$(run -- tst)"
+check "--print-progress and --print-comments lines start with '#'" "" \
+  "$(run --print-progress --print-comments tst | grep -v '^#' | grep -v '^[0-9]* tst/')"
 check "-s shows options given after it" "yes" \
   "$(run -s --max-depth 3 | grep -q 'limited to depth 3' && echo yes)"
 check "-p: no double slash" \
