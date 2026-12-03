@@ -69,6 +69,7 @@
 #define ERR_OUT_OF_MEMORY_7 17
 #define ERR_CHDIR           18
 #define ERR_UNKNOWN_OPTION  19
+#define ERR_NULL_OUTPUT     20
 /* #define ERR_FILE_MATCH_CNT   9 */
 
 #if CYGWIN == 1
@@ -459,6 +460,28 @@ main(int argc, char *argv[])
         fprintf(stderr, "'--invert-match' can't be combined with '--exec'\n");
         release_memory_and_exit(ERR_EXEC_PROG);
     }
+    if ((g_trailing_null == TRUE) && (g_invert == FALSE))
+    {
+        /* Without --partitioned-cmp, every file of each group is
+         * printed, the first one included, and -0 drops the group
+         * indexes.  'cmpaf -0 dir | xargs -0 rm' would then remove all
+         * copies.  Only allow -0 where that can't happen. */
+        TBool partitioned = FALSE;
+        int i;
+
+        for (i = 1; i < argc; ++i)
+        {
+            if (strcmp(argv[i], "--partitioned-cmp") == 0)
+            {
+                partitioned = TRUE;
+            }
+        }
+        if (partitioned == FALSE)
+        {
+            fprintf(stderr, "'--null' requires '--partitioned-cmp' (or '--invert-match')\n");
+            release_memory_and_exit(ERR_NULL_OUTPUT);
+        }
+    }
     argc -= (optind - 1);
     argv += (optind - 1);
     if (argc == 1)
@@ -627,9 +650,11 @@ print_usage_and_exit(const char *progname, int rv)
     printf("        partition 1 that has a match in partition 0.\n");
     printf("\n");
     printf("  -0 | --null\n");
-    printf("        In conjunction with --partitioned-cmp and no -x (--exec), will output the filenames\n");
-    printf("        with a trailing NULL character.  Usable with 'xargs -0 ...'.  See the comments below\n");
-    printf("        for an explanation.\n");
+    printf("        In conjunction with --partitioned-cmp (or -v) and no -x (--exec), will output\n");
+    printf("        the filenames with a trailing NULL character.  Usable with 'xargs -0 ...'.\n");
+    printf("        See the comments below for an explanation.  Refused without\n");
+    printf("        --partitioned-cmp or -v, as all files of each equal group (originals\n");
+    printf("        included) would be printed without group indexes.\n");
     printf("\n");
     printf("  --\n");
     printf("        Marks the end of arguments.  Useful if first file or directory\n");

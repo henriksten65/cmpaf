@@ -387,6 +387,9 @@ check "--file-match bad regex" "7" "$(status --file-match '(' tst)"
 check "-v with --exec" "3" "$(status -v -x echo tst)"
 check "--partitioned-cmp before any entry" "16" "$(status --partitioned-cmp tst)"
 check "-- ends options" "$(run tst)" "$(run -- tst)"
+check "-0 without --partitioned-cmp is refused" "20" "$(status -0 tst)"
+check "-0 without --partitioned-cmp prints nothing" "" "$(run -0 tst | tr '\0' '|')"
+check "-0 with --partitioned-cmp is allowed" "0" "$(status -0 tst/a --partitioned-cmp tst/c)"
 
 # ------------------------------------------------------------------------
 
