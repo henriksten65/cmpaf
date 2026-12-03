@@ -10,6 +10,11 @@
 # Linux) or a non-root user; they are skipped otherwise.
 
 CMPAF=${CMPAF:-./cmpaf}
+# Absolute, as some tests run cmpaf in another directory
+case $CMPAF in
+  /*) ;;
+  */*) CMPAF=$PWD/$CMPAF ;;
+esac
 CC=${CC:-cc}
 
 passed=0
@@ -91,7 +96,8 @@ cp tst/b/b_f1 tst/c/
 cp tst/c/c_f1 tst/a/
 
 mkdir -p tst2/size tst2/depth/x/y tst2/hl tst2/crc tst2/big tst2/many \
-         "tst2/sp ace" tst2/sl tst2/ur tst2/chg
+         "tst2/sp ace" tst2/sl tst2/ur tst2/chg tst2/dash/-dir tst2/fm/x \
+         tst2/race/sub tst2/elsewhere/deep
 
 # Pairs of equal files of sizes 0, 1, 5 and 10
 : > tst2/size/e1
@@ -146,6 +152,21 @@ head -c 100000 /dev/zero > tst2/chg/2
 
 echo uniq > tst2/lone
 
+# Names starting with '-'
+echo dash > tst2/dash/-n
+echo dash > tst2/dash/other
+echo dash > tst2/dash/-dir/f
+
+echo fm > tst2/fm/a_f1
+echo fm > tst2/fm/x/a_f1
+echo fm > tst2/fm/b_f1
+
+# tst2/race/sub is replaced by a symbolic link to ../elsewhere/deep
+# while cmpaf runs (see swapdir.c below)
+echo race > tst2/race/g
+echo race > tst2/race/sub/f
+echo race > tst2/elsewhere/deep/h
+
 # ------------------------------------------------------------------------
 # Basic output (expected output in tst_results/)
 
@@ -188,6 +209,10 @@ check "--file-match" \
 check "--file-match, last one counts" \
 "0 tst2/size/s5a
 1 tst2/size/s5b" "$(run --file-match '^s1' --file-match '^s5' tst2/size)"
+
+check "--file-match on file arguments uses the file name only" \
+"0 tst2/fm/a_f1
+1 tst2/fm/x/a_f1" "$(run --file-match '^a_f1$' tst2/fm/a_f1 tst2/fm/x/a_f1 tst2/fm/b_f1)"
 
 check "-v ignores files excluded by --file-match" \
 "tst2/size/s1a
@@ -292,6 +317,14 @@ check "--exec, partitioned" \
 tst/c/c_f1
 tst/c/a_f1" "$(run -x echo tst/a tst/b --partitioned-cmp tst/c)"
 
+check "--exec: names starting with '-' get a './' prefix" \
+"./-n other" "$(cd tst2/dash && run -x echo -- -n other)"
+
+check "names starting with '-' in output" \
+"0 ./-dir/f
+1 ./-n
+2 other" "$(cd tst2/dash && run -- -dir -n other)"
+
 check "--exec of a missing program: one error per group" "4" \
   "$(run_err -x ./no-such-program tst | grep -c 'execvp')"
 
@@ -340,8 +373,28 @@ int open(const char *p, int f, ...)
 }
 int open64(const char *p, int f, ...) { return open(p, f); }
 EOF
+  cat > tst2/swapdir.c <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+/* Replace directory "sub" by a symbolic link just before cmpaf opens it */
+int open(const char *p, int f, ...)
+{
+  static int done;
+  int (*real_open)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+  if (!done && strcmp(p, "sub") == 0) {
+    done = 1;
+    if (rename("sub", "sub.old") != 0 || symlink("../elsewhere/deep", "sub") != 0) return -1;
+  }
+  return real_open(p, f);
+}
+int open64(const char *p, int f, ...) { return open(p, f); }
+EOF
   if $CC -shared -fPIC -o tst2/nommap.so tst2/nommap.c 2>/dev/null &&
-     $CC -shared -fPIC -o tst2/shrink.so tst2/shrink.c -ldl 2>/dev/null ; then
+     $CC -shared -fPIC -o tst2/shrink.so tst2/shrink.c -ldl 2>/dev/null &&
+     $CC -shared -fPIC -o tst2/swapdir.so tst2/swapdir.c -ldl 2>/dev/null ; then
     shims=yes
   fi
 fi
@@ -366,10 +419,14 @@ if [ $shims = yes ] ; then
   head -c 100000 /dev/zero > tst2/chg/2
   check "file shrinks while running: reported" "yes" \
     "$(run_err tst2/chg | grep -q 'changed while' && echo yes)"
+
+  RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/swapdir.so"
+  check "directory replaced by a symbolic link is not followed" "" "$(run tst2/race)"
   RUN_PREFIX=
 else
   skip "without mmap" "needs Linux and a C compiler (CC=$CC)"
   skip "file shrinks while running" "needs Linux and a C compiler (CC=$CC)"
+  skip "directory replaced by a symbolic link" "needs Linux and a C compiler (CC=$CC)"
 fi
 
 # ------------------------------------------------------------------------
@@ -387,6 +444,8 @@ check "--file-match bad regex" "7" "$(status --file-match '(' tst)"
 check "-v with --exec" "3" "$(status -v -x echo tst)"
 check "--partitioned-cmp before any entry" "16" "$(status --partitioned-cmp tst)"
 check "-- ends options" "$(run tst)" "$(run -- tst)"
+check "-s shows the settings given" "yes" \
+  "$(run --max-file-size 5 --file-match 'x$' -s | grep -q 'Only file names matching: x\$' && echo yes)"
 check "-0 without --partitioned-cmp is refused" "20" "$(status -0 tst)"
 check "-0 without --partitioned-cmp prints nothing" "" "$(run -0 tst | tr '\0' '|')"
 check "-0 with --partitioned-cmp is allowed" "0" "$(status -0 tst/a --partitioned-cmp tst/c)"

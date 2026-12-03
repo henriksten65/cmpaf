@@ -180,6 +180,7 @@ static TBool      g_invert = FALSE;
 /*static regex_t    g_file_match_regex[MAX_REGEX_CNT]; */
 static TBool      g_check_file_match = FALSE;
 static regex_t    g_file_match_regex;
+static const char *g_file_match_pattern = 0;
 
 static FILE      *g_print_info_fd;
 
@@ -312,6 +313,7 @@ main(int argc, char *argv[])
                     release_memory_and_exit(ERR_FILE_MATCH);
                 }
                 g_check_file_match = TRUE;
+                g_file_match_pattern = argv[2];
                 --argc;
                 ++argv;
             }
@@ -719,6 +721,15 @@ print_settings_and_exit(void)
     {
         printf("  Minimum file size accepted for inclusion: %llu\n", (unsigned long long)g_min_file_size);
     }
+    if (g_check_max_file_size == TRUE)
+    {
+        printf("Maximum file size accepted for inclusion: %llu\n", (unsigned long long)g_max_file_size);
+    }
+    if (g_check_file_match == TRUE)
+    {
+        printf("Only file names matching: %s\n", g_file_match_pattern);
+    }
+    printf("Print files without an equal file instead (--invert-match): %s\n", (g_invert == TRUE) ? "yes" : "no");
     if (g_span_filesystems)
     {
         printf("Recurse into encountered (mounted) filesystems\n");
@@ -745,9 +756,12 @@ hs_get_current_dir_name(void)
 #endif
 
 static EntryInfo *add_to_collection(char *path, const char *entry_name, hs_stat_s *buf);
-static void collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, uint32_t entry_name_len, uint32_t depth);
+static void collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, uint32_t entry_name_len, uint32_t depth,
+                             const hs_stat_s *expected, int parent_fd);
 
 static dev_t g_current_dev = 0;
+
+static char *mem_alloc_string(uint32_t len);
 
 static void
 collect_entry_info_pathless(char *entry_name)
@@ -767,8 +781,21 @@ collect_entry_info_pathless(char *entry_name)
     }
     else
     {
-        uint32_t entry_name_len = strlen(entry_name);
+        uint32_t entry_name_len;
         EntryInfo *entryInfo;
+
+        if (entry_name[0] == '-')
+        {
+            /* Make all names built from this argument start with "./",
+             * so --exec programs (and xargs) don't take them for options */
+            char *name = mem_alloc_string(strlen(entry_name) + 3);
+
+            name[0] = '.';
+            name[1] = '/';
+            strcpy(name + 2, entry_name);
+            entry_name = name;
+        }
+        entry_name_len = strlen(entry_name);
 
         if (!S_ISREG(buf.st_mode) && !S_ISDIR(buf.st_mode))
         {
@@ -782,28 +809,69 @@ collect_entry_info_pathless(char *entry_name)
         {
             if (entryInfo->collect.type == 'd')
             {
-                collect_dir_info(NULL, 0, entry_name, entry_name_len, 0);
+                collect_dir_info(NULL, 0, entry_name, entry_name_len, 0, &buf, -1);
             }
         }
     }
 }
 
-static char *mem_alloc_string(uint32_t len);
-
-static void
-collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, uint32_t entry_name_len, uint32_t depth)
+/*
+ * Is the directory we opened the one lstat() saw?  If not, it was
+ * replaced (e.g. by a symbolic link) in between.  On Cygwin, hs_lstat()
+ * makes up inode numbers, so only the device can be checked.
+ */
+static TBool
+same_directory(const hs_stat_s *opened, const hs_stat_s *expected)
 {
-    /* The 'entry_name' is a proper subdirectory in the current directory. */
-    if (chdir(entry_name) != 0)
+    if (!S_ISDIR(opened->st_mode) || (opened->st_dev != expected->st_dev))
+    {
+        return FALSE;
+    }
+#if CYGWIN == 1
+    return TRUE;
+#else
+    return (opened->st_ino == expected->st_ino) ? TRUE : FALSE;
+#endif
+}
+
+/*
+ * Collect the entries of directory 'entry_name' (in the current
+ * directory), which lstat() described as 'expected'.  'parent_fd' is an
+ * open descriptor for the current directory, to return to afterwards;
+ * -1 for a command-line argument (main() returns to the original
+ * directory itself).
+ */
+static void
+collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, uint32_t entry_name_len, uint32_t depth,
+                 const hs_stat_s *expected, int parent_fd)
+{
+    /* Don't follow a symbolic link that replaced the directory after lstat() */
+    int dir_fd = open(entry_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    hs_stat_s opened;
+
+    if (dir_fd == -1)
+    {
+        if (g_print_open_error == TRUE)
+        {
+            fprintf(stderr, "%s:%d: Error: Couldn't open directory '%s', errno = %d\n", __FILE__, __LINE__, entry_name, errno);
+        }
+    }
+    else if ((hs_fstat_fnc(dir_fd, &opened) != 0) || (same_directory(&opened, expected) == FALSE))
+    {
+        fprintf(stderr, "%s:%d: Skipping directory '%s': it changed while cmpaf was running\n", __FILE__, __LINE__, entry_name);
+        close(dir_fd);
+    }
+    else if (fchdir(dir_fd) != 0)
     {
         if (g_print_open_error == TRUE)
         {
             fprintf(stderr, "%s:%d: Error: Couldn't chdir to '%s', errno = %d\n", __FILE__, __LINE__, entry_name, errno);
         }
+        close(dir_fd);
     }
     else
     {
-        DIR *dirp = opendir(".");
+        DIR *dirp = fdopendir(dir_fd);
 
         if (dirp == 0)
         {
@@ -811,6 +879,7 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
             {
                 fprintf(stderr, "%s:%d: Error: Couldn't open directory '%s/%s'\n", __FILE__, __LINE__, path, entry_name);
             }
+            close(dir_fd);
         }
         else
         {
@@ -880,7 +949,8 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
                                 {
                                     if (entryInfo->collect.type == 'd')
                                     {
-                                        collect_dir_info(new_path, new_path_len, direntp->d_name, new_entry_name_len, depth + 1);
+                                        collect_dir_info(new_path, new_path_len, direntp->d_name, new_entry_name_len, depth + 1,
+                                                         &buf, dirfd(dirp));
                                     }
                                 }
                             }
@@ -890,7 +960,18 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
             }
             closedir(dirp);
         }
-        chdir_or_exit("..");
+        if (parent_fd != -1)
+        {
+            /* Back to the parent: by descriptor, as ".." need not be
+             * the directory we came from (the directory may have been
+             * moved meanwhile) */
+            if (fchdir(parent_fd) != 0)
+            {
+                fprintf(stderr, "%s:%d: Error: Couldn't return to the parent of '%s' -- ", __FILE__, __LINE__, entry_name);
+                perror("fchdir");
+                release_memory_and_exit(ERR_CHDIR);
+            }
+        }
     }
 }
 
@@ -906,6 +987,18 @@ typedef struct HashTableRoot_s
 } HashTableRoot;
 
 static HashTableRoot *get_hash_table(dev_t dev);
+
+/*
+ * The file name without directories: command-line arguments ('path' ==
+ * 0) may contain a path, as in "dir/file".
+ */
+static const char *
+file_name_part(const char *path, const char *entry_name)
+{
+    const char *slash = (path == 0) ? strrchr(entry_name, '/') : 0;
+
+    return (slash != 0) ? slash + 1 : entry_name;
+}
 static void increase_hash_table_size(HashTableRoot *h);
 static EntryInfo *mem_alloc_EntryInfo(void);
 
@@ -1021,7 +1114,7 @@ add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
             if ((type == 'd')
                 || (((g_check_min_file_size == FALSE) || (buf->st_size >= g_min_file_size)) &&
                     ((g_check_max_file_size == FALSE) || (buf->st_size <= g_max_file_size)) &&
-                    ((g_check_file_match == FALSE) || (regexec(&g_file_match_regex, entry_name, 0, 0, 0) == 0))))
+                    ((g_check_file_match == FALSE) || (regexec(&g_file_match_regex, file_name_part(path, entry_name), 0, 0, 0) == 0))))
             {
                 DBGMSG("including entry %s\n", entry_name);
                 ei = mem_alloc_EntryInfo();
