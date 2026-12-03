@@ -69,6 +69,7 @@
 #define ERR_OUT_OF_MEMORY_7 17
 #define ERR_CHDIR           18
 #define ERR_UNKNOWN_OPTION  19
+#define ERR_WRITE           20 /* Exit status: output couldn't be written */
 /* #define ERR_FILE_MATCH_CNT   9 */
 
 #if CYGWIN == 1
@@ -138,7 +139,8 @@ typedef struct EntryInfo_s
     struct EntryInfo_s *next;
 } EntryInfo;
 
-static char      *original_dir = 0;
+static char      *original_dir = 0;     /* Only used if original_dir_fd can't be opened */
+static int        original_dir_fd = -1;
 
 static char      *g_exec_prog = 0;
 static char     **g_argv = 0;
@@ -210,7 +212,7 @@ static TBool compare_file_contents(int fd_i, int fd_j,
                                    EntryInfo *entry_i, EntryInfo *entry_j);
 static void file_size_readable_init(void);
 static int  hs_lstat(const char *path, hs_stat_s *buf);
-static void chdir_or_exit(const char *dir);
+static void return_to_original_dir(void);
 static void ensure_argv_capacity(uint32_t cap);
 static void print_unique_entry(const EntryInfo *ei, TBool name_is_full);
 
@@ -220,16 +222,29 @@ main(int argc, char *argv[])
     int rv = 0;
     const char *progname = argv[0];
     TBool end_of_args = FALSE;
+    TBool print_settings = FALSE;
 
     g_print_info_fd = stdout;
     mem_init();
     hash_init();
     file_size_readable_init();
-    original_dir = getcwd(NULL, 0);
-    if (original_dir == 0)
+    /* Return to the starting directory by descriptor: its path may not
+     * work any more (renamed while running) or at all (getcwd() fails
+     * for deleted or very deep directories) */
+#ifdef O_PATH
+    original_dir_fd = open(".", O_PATH | O_DIRECTORY);
+#else
+    original_dir_fd = open(".", O_RDONLY | O_DIRECTORY);
+#endif
+    if (original_dir_fd == -1)
     {
-        fprintf(stderr, "%s:%d: get_current_dir_name() failed\n", __FILE__, __LINE__);
-        release_memory_and_exit(ERR_ORIGINAL_DIR);
+        original_dir = getcwd(NULL, 0);
+        if (original_dir == 0)
+        {
+            fprintf(stderr, "%s:%d: Couldn't open or get the current directory -- ", __FILE__, __LINE__);
+            perror("getcwd");
+            release_memory_and_exit(ERR_ORIGINAL_DIR);
+        }
     }
 
     while ((argc > 1) && (argv[1][0] == '-') && (end_of_args == FALSE))
@@ -244,7 +259,8 @@ main(int argc, char *argv[])
                  (strcmp(argv[1], "--settings") == 0) ||
                  (strcmp(argv[1], "--print-settings-and-exit") == 0))
         {
-            print_settings_and_exit();
+            /* After all options, so they are all shown */
+            print_settings = TRUE;
         }
         else if ((strcmp(argv[1], "-m") == 0) ||
                  (strcmp(argv[1], "--max-depth") == 0))
@@ -457,6 +473,10 @@ main(int argc, char *argv[])
         --argc;
         ++argv;
     }
+    if (print_settings == TRUE)
+    {
+        print_settings_and_exit();
+    }
     if (g_trailing_null)
     {
         g_print_info_fd = stderr;
@@ -505,7 +525,7 @@ main(int argc, char *argv[])
                     fprintf(g_print_info_fd, "# Collecting files in '%s'\n", argv[i]);
                 }
                 collect_entry_info_pathless(argv[i]);
-                chdir_or_exit(original_dir);
+                return_to_original_dir();
             }
         }
     }
@@ -514,7 +534,7 @@ main(int argc, char *argv[])
     {
         fprintf(g_print_info_fd, "# All file entries collected, starting to compare.\n");
     }
-    chdir_or_exit(original_dir);
+    return_to_original_dir();
     if (g_print_progress == TRUE)
     {
         fprintf(g_print_info_fd, "f %u / d %u   \n", g_total_files, g_total_dirs);
@@ -524,6 +544,12 @@ main(int argc, char *argv[])
     if (g_read_error == TRUE)
     {
         rv = ERR_READ_FILE;
+    }
+    if ((fflush(stdout) != 0) || ferror(stdout))
+    {
+        /* E.g. a full disk: the list of files is incomplete */
+        perror("cmpaf: Error writing output");
+        rv = ERR_WRITE;
     }
 
     return rv;
@@ -547,6 +573,11 @@ release_memory(void)
     {
         regfree(&g_file_match_regex);
         g_check_file_match = FALSE;
+    }
+    if (original_dir_fd != -1)
+    {
+        close(original_dir_fd);
+        original_dir_fd = -1;
     }
     if (original_dir != 0)
     {
@@ -663,8 +694,9 @@ print_usage_and_exit(const char *progname, int rv)
     printf("  prefixed with a 'h'.\n\n");
     printf("  By default, the flag '--min-file-size 1' will be set.\n\n");
     printf("  Exit status is 0 on success, %d if some file or directory couldn't be\n", ERR_READ_FILE);
-    printf("  read (also with --dont-print-open-error), or another non-zero value for\n");
-    printf("  errors that stop cmpaf, such as bad options.\n\n");
+    printf("  read (also with --dont-print-open-error), %d if the output couldn't be\n", ERR_WRITE);
+    printf("  written, or another non-zero value for errors that stop cmpaf, such as\n");
+    printf("  bad options.\n\n");
     printf("  When using -x (--exec), if there are more equal files than '--max-exec-params',\n");
     printf("  the additional file names will be silently not appended to the generated\n");
     printf("  command line.\n\n");
@@ -906,7 +938,8 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
                     new_path_len = path_len + entry_name_len + 1;
                 }
             }
-            while ((direntp = readdir(dirp)) != NULL)
+            /* errno tells a readdir() error from the end of the directory */
+            while ((errno = 0, direntp = readdir(dirp)) != NULL)
             {
                 if ((direntp->d_name[0] == '.') &&
                     ((direntp->d_name[1] == '\0') ||
@@ -956,6 +989,15 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
                     }
                 }
             }
+            if (errno != 0)
+            {
+                g_read_error = TRUE;
+                if (g_print_open_error == TRUE)
+                {
+                    fprintf(stderr, "%s:%d: Error: Couldn't read all of directory '%s' -- ", __FILE__, __LINE__, new_path);
+                    perror("readdir");
+                }
+            }
             closedir(dirp);
         }
         if (parent_fd != -1)
@@ -1000,6 +1042,24 @@ file_name_part(const char *path, const char *entry_name)
 static void increase_hash_table_size(HashTableRoot *h);
 static EntryInfo *mem_alloc_EntryInfo(void);
 
+/* One line of --print-entries output: "<tag><type> <path>/<name>" */
+static void
+print_collected(const char *tag, char type, const char *path, const char *name)
+{
+    if ((path == 0) || (path[0] == '\0'))
+    {
+        fprintf(g_print_info_fd, "%s%c %s\n", tag, type, name);
+    }
+    else if (path[strlen(path) - 1] == '/')
+    {
+        fprintf(g_print_info_fd, "%s%c %s%s\n", tag, type, path, name);
+    }
+    else
+    {
+        fprintf(g_print_info_fd, "%s%c %s/%s\n", tag, type, path, name);
+    }
+}
+
 EntryInfo *
 add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
 {
@@ -1038,22 +1098,8 @@ add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
             /* Found a hard link to something already in the table, i.e. already seen! */
             if (g_print_entries_while_collecting == TRUE)
             {
-                if (ei->path == 0)
-                {
-                    fprintf(g_print_info_fd, "H%c %s\n", ei->collect.type, ei->name);
-                }
-                else
-                {
-                    fprintf(g_print_info_fd, "H%c %s/%s\n", ei->collect.type, ei->path, ei->name);
-                }
-                if (path == 0)
-                {
-                    fprintf(g_print_info_fd, "h%c %s\n", type, entry_name);
-                }
-                else
-                {
-                    fprintf(g_print_info_fd, "h%c %s/%s\n", type, path, entry_name);
-                }
+                print_collected("H", ei->collect.type, ei->path, ei->name);
+                print_collected("h", type, path, entry_name);
             }
             /* Already collected: don't collect (or recurse into) it again */
             ei = 0;
@@ -1062,26 +1108,9 @@ add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
         {
             uint32_t entry_name_len = strlen(entry_name);
 
-            if (path == 0)
+            if (g_print_entries_while_collecting == TRUE)
             {
-                if (g_print_entries_while_collecting == TRUE)
-                {
-                    fprintf(g_print_info_fd, "%c %s\n", type, entry_name);
-                }
-            }
-            else
-            {
-                if (g_print_entries_while_collecting == TRUE)
-                {
-                    if ((path[0] != '\0') && (path[strlen(path) - 1] == '/'))
-                    {
-                        fprintf(g_print_info_fd, "%c %s%s\n", type, path, entry_name);
-                    }
-                    else
-                    {
-                        fprintf(g_print_info_fd, "%c %s/%s\n", type, path, entry_name);
-                    }
-                }
+                print_collected("", type, path, entry_name);
             }
 #if 0
             DBGMSG("type = %c, g_check_min_file_size = %d, buf->st_size = %u, g_check_max_file_size = %d, buf->st_size = %u\n", type, g_check_min_file_size, (uint32_t)buf->st_size, g_check_max_file_size, (uint32_t)buf->st_size);
@@ -2150,11 +2179,11 @@ parse_unsigned(const char *s, unsigned long long max, unsigned long long *value)
 }
 
 static void
-chdir_or_exit(const char *dir)
+return_to_original_dir(void)
 {
-    if (chdir(dir) != 0)
+    if ((original_dir_fd != -1) ? (fchdir(original_dir_fd) != 0) : (chdir(original_dir) != 0))
     {
-        fprintf(stderr, "%s:%d: Error: Couldn't chdir to '%s' -- ", __FILE__, __LINE__, dir);
+        fprintf(stderr, "%s:%d: Error: Couldn't return to the starting directory -- ", __FILE__, __LINE__);
         perror("chdir");
         release_memory_and_exit(ERR_CHDIR);
     }

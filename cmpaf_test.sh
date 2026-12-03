@@ -461,6 +461,43 @@ int open(const char *p, int f, ...)
 }
 int open64(const char *p, int f, ...) { return open(p, f); }
 EOF
+  cat > tst2/rderr.c <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <dirent.h>
+#include <errno.h>
+/* readdir() fails with EIO after two entries */
+static int n;
+struct dirent64 *readdir64(DIR *d)
+{
+  struct dirent64 *(*real)(DIR *) = (struct dirent64 *(*)(DIR *))dlsym(RTLD_NEXT, "readdir64");
+  if (++n > 2) { errno = EIO; return 0; }
+  return real(d);
+}
+struct dirent *readdir(DIR *d)
+{
+  struct dirent *(*real)(DIR *) = (struct dirent *(*)(DIR *))dlsym(RTLD_NEXT, "readdir");
+  if (++n > 2) { errno = EIO; return 0; }
+  return real(d);
+}
+EOF
+  cat > tst2/rename.c <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+/* Rename the starting directory ($OD to $OD2) once cmpaf opens directory "d" */
+int open(const char *p, int f, ...)
+{
+  static int done;
+  int (*real_open)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+  int fd = real_open(p, f);
+  if (!done && strcmp(p, "d") == 0) { done = 1; rename(getenv("OD"), getenv("OD2")); }
+  return fd;
+}
+int open64(const char *p, int f, ...) { return open(p, f); }
+EOF
   cat > tst2/swapdir.c <<'EOF'
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -482,7 +519,9 @@ int open64(const char *p, int f, ...) { return open(p, f); }
 EOF
   if $CC -shared -fPIC -o tst2/nommap.so tst2/nommap.c 2>/dev/null &&
      $CC -shared -fPIC -o tst2/shrink.so tst2/shrink.c -ldl 2>/dev/null &&
-     $CC -shared -fPIC -o tst2/swapdir.so tst2/swapdir.c -ldl 2>/dev/null ; then
+     $CC -shared -fPIC -o tst2/swapdir.so tst2/swapdir.c -ldl 2>/dev/null &&
+     $CC -shared -fPIC -o tst2/rderr.so tst2/rderr.c -ldl 2>/dev/null &&
+     $CC -shared -fPIC -o tst2/rename.so tst2/rename.c -ldl 2>/dev/null ; then
     shims=yes
   fi
 fi
@@ -510,11 +549,25 @@ if [ $shims = yes ] ; then
 
   RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/swapdir.so"
   check "directory replaced by a symbolic link is not followed" "" "$(run tst2/race)"
+
+  RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/rderr.so"
+  check "readdir() error: exit status 15" "15" "$(status tst)"
+  check "readdir() error: reported" "yes" "$(run_err tst | grep -q 'read all of directory' && echo yes)"
+
+  mkdir -p tst2/od/w/d
+  echo od > tst2/od/w/d/a
+  echo od > tst2/od/w/d/b
+  RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/rename.so OD=$PWD/tst2/od/w OD2=$PWD/tst2/od/w2"
+  check "starting directory renamed while running" \
+"0 d/a
+1 d/b" "$(cd tst2/od/w && run d)"
   RUN_PREFIX=
 else
   skip "without mmap" "needs Linux and a C compiler (CC=$CC)"
   skip "file shrinks while running" "needs Linux and a C compiler (CC=$CC)"
   skip "directory replaced by a symbolic link" "needs Linux and a C compiler (CC=$CC)"
+  skip "readdir() error" "needs Linux and a C compiler (CC=$CC)"
+  skip "starting directory renamed while running" "needs Linux and a C compiler (CC=$CC)"
 fi
 
 # ------------------------------------------------------------------------
@@ -538,6 +591,16 @@ check "--file-match bad regex" "7" "$(status --file-match '(' tst)"
 check "-v with --exec" "3" "$(status -v -x echo tst)"
 check "--partitioned-cmp before any entry" "16" "$(status --partitioned-cmp tst)"
 check "-- ends options" "$(run tst)" "$(run -- tst)"
+check "-s shows options given after it" "yes" \
+  "$(run -s --max-depth 3 | grep -q 'limited to depth 3' && echo yes)"
+check "-p: no double slash" \
+"Hf tst2/hl/2
+hf tst2/hl/1" "$(run -p tst2/hl/ | grep -i '^h')"
+if [ -w /dev/full ] ; then
+  check "write error (full disk): exit status 20" "20" "$($RUN_PREFIX "$CMPAF" tst > /dev/full 2>/dev/null; echo $?)"
+else
+  skip "write error" "no /dev/full"
+fi
 check "-s shows the settings given" "yes" \
   "$(run --max-file-size 5 --file-match 'x$' -s | grep -q 'Only file names matching: x\$' && echo yes)"
 
