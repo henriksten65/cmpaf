@@ -9,14 +9,10 @@
 
 /*
  * TODO (not sorted):
- *  - Flag to only print unique files (i.e. some kind of "inverted" output).
- *  - When mmap fails, read files (and compare) instead.
- *  - Output filenames either with trailing NULLs or quoted for shell usage.
  *  - Make number of parameters to execv() flexible but limit at ARG_MAX (through sysconf()?).
  *    N.B.: ARG_MAX is the (character) length of the arguments, not the number of arguments.
- *  - A "test script" of some sort that checks the functionality of cmpaf.  Would be
- *    nice if it could test large files (> 2^32 bytes), files too large for mmap(),
- *    and so on...
+ *  - Tests with large files (> 2^32 bytes); see cmpaf_test.sh and cmpaf_fuzz.py
+ *    for the existing tests.
  *  - Also output how much space will be deleted if all extraneous copies are removed.
  *  - Add functionality for option '--print-summary'
  */
@@ -36,6 +32,9 @@
 #include <regex.h>
 #include <limits.h>
 #include <mntent.h>
+#ifndef MOUNTED
+# define MOUNTED "/etc/mtab"
+#endif
 
 #include "cmpaf.h"
 
@@ -513,8 +512,49 @@ main(int argc, char *argv[])
         fprintf(stderr, "'--invert-match' can't be combined with '--exec'\n");
         release_memory_and_exit(ERR_EXEC_PROG);
     }
+    if (end_of_args == FALSE)
+    {
+        /* Options must come before the files: an option after them would
+         * otherwise be taken for a (missing) file and silently ignored */
+        int i;
+
+        for (i = 1; i < argc; ++i)
+        {
+            if ((argv[i][0] == '-') && (strcmp(argv[i], "--partitioned-cmp") != 0))
+            {
+                fprintf(stderr, "cmpaf: '%s' after the files: options must come first.  For file names\n"
+                        "starting with '-', put '--' before the file names.\n", argv[i]);
+                release_memory_and_exit(ERR_UNKNOWN_OPTION);
+            }
+        }
+    }
     argc -= (optind - 1);
     argv += (optind - 1);
+    {
+        /* --partitioned-cmp: once, with files on both sides.  Otherwise
+         * the result would be empty, or files meant for partition 0 (to
+         * be kept) would end up in partition 1 (whose copies are listed) */
+        int i;
+        int marker = 0;
+
+        for (i = 1; i < argc; ++i)
+        {
+            if (strcmp(argv[i], "--partitioned-cmp") == 0)
+            {
+                if (marker != 0)
+                {
+                    fprintf(stderr, "cmpaf: '--partitioned-cmp' given more than once\n");
+                    release_memory_and_exit(ERR_PARTITIONED_CMP);
+                }
+                marker = i;
+            }
+        }
+        if ((marker != 0) && ((marker == 1) || (marker == argc - 1)))
+        {
+            fprintf(stderr, "cmpaf: '--partitioned-cmp' needs files or directories both before and after it\n");
+            release_memory_and_exit(ERR_PARTITIONED_CMP);
+        }
+    }
     if (argc == 1)
     {
         if (g_print_comments == TRUE)
@@ -531,18 +571,12 @@ main(int argc, char *argv[])
         {
             if (strcmp(argv[i], "--partitioned-cmp") == 0)
             {
-                if (g_partitioned_compare == TRUE)
+                /* Only once (checked above) */
+                g_partitioned_compare = TRUE;
+                g_current_partition = 1;
+                if (g_print_comments == TRUE)
                 {
-                    fprintf(stderr, "Found extra '--partitioned-cmp' -- ignored.\n");
-                }
-                else
-                {
-                    g_partitioned_compare = TRUE;
-                    g_current_partition = 1;
-                    if (g_print_comments == TRUE)
-                    {
-                        fprintf(g_print_info_fd, "# Switched to partition %d\n", g_current_partition);
-                    }
+                    fprintf(g_print_info_fd, "# Switched to partition %d\n", g_current_partition);
                 }
             }
             else
@@ -707,7 +741,8 @@ print_usage_and_exit(const char *progname, int rv)
     printf("        those to the left are in partition 0, those to the right are in\n");
     printf("        partition 1 - compare only when files are in different partitions.\n");
     printf("        Will only print (or execute 'progname' (for -x)) filenames from\n");
-    printf("        partition 1 that has a match in partition 0.\n");
+    printf("        partition 1 that has a match in partition 0.  May be given once,\n");
+    printf("        with files or directories both before and after it.\n");
     printf("\n");
     printf("  -0 | --null\n");
     printf("        End each output record with a NUL character instead of a newline,\n");
@@ -774,7 +809,9 @@ print_usage_and_exit(const char *progname, int rv)
 static void
 print_settings_and_exit(void)
 {
+    printf("Program to call for each group (--exec): %s\n", (g_exec_prog != 0) ? g_exec_prog : "none");
     printf("Max parameters for call of external program: %u\n", g_max_execv_parameters);
+    printf("Output records end with: %s\n", (g_trailing_null == TRUE) ? "NUL (-0)" : "newline");
     /* printf("Maximal number of vector entries in per-device hash tables: %u\n", 3 << 30); */
     if (g_check_max_depth == FALSE)
     {
@@ -850,7 +887,7 @@ collect_entry_info_pathless(char *entry_name)
         g_read_error = TRUE;
         if (g_print_open_error == TRUE)
         {
-            fprintf(stderr, "%s:%d: Error: lstat()/lstat64() returned %d on '%s'\n", __FILE__, __LINE__, errno, entry_name);
+            fprintf(stderr, "%s:%d: Error: Couldn't get information about '%s' -- lstat: %s\n", __FILE__, __LINE__, entry_name, strerror(errno));
         }
     }
     else
@@ -900,6 +937,22 @@ depth_allows_entries(uint32_t depth)
 }
 
 /*
+ * The separator to print between 'path' (may be 0 or "") and a name in
+ * it, for messages: "%s%s%s", dir_path(path), dir_sep(path), name
+ */
+static const char *
+dir_path(const char *path)
+{
+    return (path == 0) ? "" : path;
+}
+
+static const char *
+dir_sep(const char *path)
+{
+    return ((path == 0) || (path[0] == '\0') || (path[strlen(path) - 1] == '/')) ? "" : "/";
+}
+
+/*
  * Is the directory we opened the one lstat() saw?  If not, it was
  * replaced (e.g. by a symbolic link) in between.
  */
@@ -931,13 +984,15 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
         g_read_error = TRUE;
         if (g_print_open_error == TRUE)
         {
-            fprintf(stderr, "%s:%d: Error: Couldn't open directory '%s', errno = %d\n", __FILE__, __LINE__, entry_name, errno);
+            fprintf(stderr, "%s:%d: Error: Couldn't open directory '%s%s%s' -- %s\n", __FILE__, __LINE__,
+                    dir_path(path), dir_sep(path), entry_name, strerror(errno));
         }
     }
     else if ((hs_fstat_fnc(dir_fd, &opened) != 0) || (same_directory(&opened, expected) == FALSE))
     {
         g_read_error = TRUE;
-        fprintf(stderr, "%s:%d: Skipping directory '%s': it changed while cmpaf was running\n", __FILE__, __LINE__, entry_name);
+        fprintf(stderr, "%s:%d: Skipping directory '%s%s%s': it changed while cmpaf was running\n", __FILE__, __LINE__,
+                dir_path(path), dir_sep(path), entry_name);
         close(dir_fd);
     }
     else if (fchdir(dir_fd) != 0)
@@ -945,7 +1000,8 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
         g_read_error = TRUE;
         if (g_print_open_error == TRUE)
         {
-            fprintf(stderr, "%s:%d: Error: Couldn't chdir to '%s', errno = %d\n", __FILE__, __LINE__, entry_name, errno);
+            fprintf(stderr, "%s:%d: Error: Couldn't chdir to '%s%s%s' -- %s\n", __FILE__, __LINE__,
+                    dir_path(path), dir_sep(path), entry_name, strerror(errno));
         }
         close(dir_fd);
     }
@@ -958,7 +1014,8 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
             g_read_error = TRUE;
             if (g_print_open_error == TRUE)
             {
-                fprintf(stderr, "%s:%d: Error: Couldn't open directory '%s/%s'\n", __FILE__, __LINE__, path, entry_name);
+                fprintf(stderr, "%s:%d: Error: Couldn't open directory '%s%s%s' -- %s\n", __FILE__, __LINE__,
+                        dir_path(path), dir_sep(path), entry_name, strerror(errno));
             }
             close(dir_fd);
         }
@@ -1009,7 +1066,8 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
                         g_read_error = TRUE;
                         if (g_print_open_error == TRUE)
                         {
-                            fprintf(stderr, "%s:%d: Error: lstat()/lstat64() returned %d on '%s' (path %s) -- lstat()/lstat64(): %s\n", __FILE__, __LINE__, errno, direntp->d_name, path, strerror(errno));
+                            fprintf(stderr, "%s:%d: Error: Couldn't get information about '%s%s%s' -- lstat: %s\n", __FILE__, __LINE__,
+                                    new_path, dir_sep(new_path), direntp->d_name, strerror(errno));
                         }
                     }
                     else
@@ -1059,7 +1117,8 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
              * moved meanwhile) */
             if (fchdir(parent_fd) != 0)
             {
-                fprintf(stderr, "%s:%d: Error: Couldn't return to the parent of '%s' -- fchdir: %s\n", __FILE__, __LINE__, entry_name, strerror(errno));
+                fprintf(stderr, "%s:%d: Error: Couldn't return to the parent of '%s%s%s' -- fchdir: %s\n", __FILE__, __LINE__,
+                        dir_path(path), dir_sep(path), entry_name, strerror(errno));
                 release_memory_and_exit(ERR_CHDIR);
             }
         }
@@ -1734,7 +1793,7 @@ open_unchanged(EntryInfo *ei)
         g_read_error = TRUE;
         if (g_print_open_error == TRUE)
         {
-            fprintf(stderr, "%s:%d: Error: open failed, errno = %d on %s -- open: %s\n", __FILE__, __LINE__, errno, ei->name, strerror(errno));
+            fprintf(stderr, "%s:%d: Error: Couldn't open %s -- %s\n", __FILE__, __LINE__, ei->name, strerror(errno));
         }
     }
     else if ((hs_fstat_fnc(fd, &buf) != 0) || !S_ISREG(buf.st_mode) || (buf.st_size != ei->size))

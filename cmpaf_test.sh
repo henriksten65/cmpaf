@@ -500,6 +500,8 @@ else
   check "unreadable file, --dont-print-open-error: no message" "" \
     "$(run_err_perm --dont-print-open-error ur)"
   check "unreadable directory: exit status 15" "15" "$(status_perm urd)"
+  check "unreadable directory: message names its path" "yes" \
+    "$(run_err_perm urd | grep -q "Couldn't open directory 'urd/sub'" && echo yes)"
   check "directory beyond --max-depth is not opened" "0" "$(status_perm --max-depth 1 md)"
   check "--max-depth 0 opens no directory" "0" "$(status_perm --max-depth 0 md/sub)"
 fi
@@ -767,7 +769,16 @@ check "--max-exec-params too small" "2" "$(status --max-exec-params 2 tst)"
 check "--file-match bad regex" "7" "$(status --file-match '(' tst)"
 check "-v with --exec" "3" "$(status -v -x echo tst)"
 check "--partitioned-cmp before any entry" "16" "$(status --partitioned-cmp tst)"
+check "--partitioned-cmp with nothing after it" "16" "$(status tst --partitioned-cmp)"
+check "--partitioned-cmp with nothing before it (after --)" "16" "$(status -- --partitioned-cmp tst)"
+check "--partitioned-cmp twice" "16" "$(status tst/a --partitioned-cmp tst/b --partitioned-cmp tst/c)"
+check "--partitioned-cmp twice: no output" "" "$(run tst/a --partitioned-cmp tst/b --partitioned-cmp tst/c)"
+check "-s shows --exec and -0" "yes" \
+  "$($CMPAF -0 -x echo -s | grep -q 'exec): echo' && $CMPAF -0 -s | grep -q 'NUL' && echo yes)"
 check "-- ends options" "$(run tst)" "$(run -- tst)"
+check "option after the files: refused" "19" "$(status tst -v)"
+check "option after the files: no output" "" "$(run tst/a --partitioned-cmp tst/c -x echo)"
+check "file name starting with '-' after '--' and other files" "0" "$(cd tst2/dash && status -- other -n)"
 check "--print-progress and --print-comments lines start with '#'" "" \
   "$(run --print-progress --print-comments tst | grep -v '^#' | grep -v '^[0-9]* tst/')"
 check "-s shows options given after it" "yes" \
