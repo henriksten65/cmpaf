@@ -10,3 +10,4 @@
 /tst_results/*.out
 *~
 /tst2/
+/tst_fuzz/

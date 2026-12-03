@@ -140,6 +140,22 @@ done
 echo space > "tst2/sp ace/f 1"
 echo space > "tst2/sp ace/f 2"
 
+# Spaces in directory and file names, for partitions and -v
+mkdir -p "tst2/sp part/a 0" "tst2/sp part/b 1" "tst2/dsp"
+echo sppart > "tst2/sp part/a 0/f 1"
+echo sppart > "tst2/sp part/b 1/f 2"
+echo unique > "tst2/sp part/b 1/u nique"
+echo dsp > "tst2/dsp/-a b"
+echo dsp > "tst2/dsp/c d"
+
+# Prints each argument on a line of its own, in brackets
+cat > tst2/showargs <<'SHOWARGS'
+#!/bin/sh
+for a in "$@" ; do printf '[%s]\n' "$a" ; done
+SHOWARGS
+chmod +x tst2/showargs
+SHOWARGS=$PWD/tst2/showargs
+
 echo symlinked > tst2/sl/target
 ln -s target tst2/sl/link
 
@@ -258,6 +274,49 @@ check "symbolic link argument is reported" "yes" \
 check "names with spaces" \
 "0 tst2/sp ace/f 1
 1 tst2/sp ace/f 2" "$(run 'tst2/sp ace')"
+
+check "names with spaces as file arguments" \
+"0 tst2/sp ace/f 1
+1 tst2/sp ace/f 2" "$(run 'tst2/sp ace/f 2' 'tst2/sp ace/f 1')"
+
+check "names with spaces, -v" "tst2/sp part/b 1/u nique" "$(run -v 'tst2/sp part')"
+
+check "names with spaces, --file-match with a space" \
+"0 tst2/sp part/a 0/f 1
+1 tst2/sp part/b 1/f 2" "$(run --file-match '^f [12]$' 'tst2/sp part')"
+
+check "names with spaces, -0" \
+"0 tst2/sp ace/f 1|1 tst2/sp ace/f 2|" "$(run -0 'tst2/sp ace' | tr '\0' '|')"
+
+check "names with spaces, partitioned" \
+"tst2/sp part/b 1/f 2" "$(run 'tst2/sp part/a 0' --partitioned-cmp 'tst2/sp part/b 1')"
+
+check "names with spaces, partitioned -0" \
+"tst2/sp part/b 1/f 2|" "$(run -0 'tst2/sp part/a 0' --partitioned-cmp 'tst2/sp part/b 1' | tr '\0' '|')"
+
+check "names with spaces, partitioned -v" \
+"tst2/sp part/b 1/u nique" "$(run -v 'tst2/sp part/a 0' --partitioned-cmp 'tst2/sp part/b 1')"
+
+check "names with spaces, --exec gets each name as one argument" \
+"[tst2/sp ace/f 1]
+[tst2/sp ace/f 2]" "$(run -x "$SHOWARGS" 'tst2/sp ace')"
+
+check "names with spaces, partitioned --exec" \
+"[tst2/sp part/b 1/f 2]" "$(run -x "$SHOWARGS" 'tst2/sp part/a 0' --partitioned-cmp 'tst2/sp part/b 1')"
+
+check "names with spaces and a leading '-', --exec" \
+"[./-a b]
+[c d]" "$(cd tst2/dsp && run -x "$SHOWARGS" -- '-a b' 'c d')"
+
+# The removal pipeline from the help text (GNU grep/sed -z), with
+# showargs instead of rm: names with spaces and newlines must survive
+if printf 'a\0' | grep -zq a 2>/dev/null && [ "$(printf 'a\0' | sed -z 's/a/b/' 2>/dev/null | tr '\0' '|')" = "b|" ] ; then
+  check "help text removal pipeline, spaces and newlines" \
+"[tst2/nl/c]
+[tst2/sp ace/f 2]" "$(run -0 tst2/nl 'tst2/sp ace' | grep -zv '^0 ' | sed -z 's/^[0-9]* //' | xargs -0 "$SHOWARGS")"
+else
+  skip "help text removal pipeline" "needs GNU grep and sed (-z)"
+fi
 
 # ------------------------------------------------------------------------
 # Comparison
