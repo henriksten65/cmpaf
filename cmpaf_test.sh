@@ -96,7 +96,7 @@ cp tst/b/b_f1 tst/c/
 cp tst/c/c_f1 tst/a/
 
 mkdir -p tst2/size tst2/depth/x/y tst2/hl tst2/crc tst2/big tst2/many \
-         "tst2/sp ace" tst2/sl tst2/ur tst2/chg tst2/dash/-dir tst2/fm/x \
+         "tst2/sp ace" tst2/sl tst2/chg tst2/dash/-dir tst2/fm/x \
          tst2/race/sub tst2/elsewhere/deep
 
 # Pairs of equal files of sizes 0, 1, 5 and 10
@@ -163,11 +163,6 @@ chmod +x tst2/killself
 echo symlinked > tst2/sl/target
 ln -s target tst2/sl/link
 
-mkdir -p tst2/urd/sub
-echo unreadable > tst2/urd/sub/f
-echo unreadable > tst2/ur/1
-echo unreadable > tst2/ur/2
-echo unreadable > tst2/ur/3
 
 head -c 100000 /dev/zero > tst2/chg/1
 head -c 100000 /dev/zero > tst2/chg/2
@@ -180,10 +175,6 @@ echo px > tst2/px/p0/a
 echo px > tst2/px/p1/b
 echo px > tst2/px/p1/c
 
-# An unreadable directory below the --max-depth limit
-mkdir -p tst2/md/sub
-echo md > tst2/md/a
-echo md > tst2/md/b
 
 # A name with a newline
 mkdir -p tst2/nl
@@ -442,29 +433,48 @@ check "--exec of a missing program: no output" "" "$(run -x ./no-such-program ts
 # ------------------------------------------------------------------------
 # Unreadable and changing files
 
-if [ "$(id -u)" = 0 ] ; then
-  skip "unreadable file" "running as root"
-  skip "unreadable file, -v" "running as root"
-  skip "unreadable file/directory: exit status" "running as root"
+# Permissions are changed in a temporary directory outside the source
+# tree: synchronised folders (e.g. Dropbox) may undo 'chmod 000' at once
+PERM_DIR=$(mktemp -d "${TMPDIR:-/tmp}/cmpaf_test.XXXXXX")
+trap 'chmod -R u+rwx "$PERM_DIR" 2>/dev/null ; rm -rf "$PERM_DIR"' EXIT
+mkdir -p "$PERM_DIR/ur" "$PERM_DIR/urd/sub" "$PERM_DIR/md/sub"
+echo unreadable > "$PERM_DIR/ur/1"
+echo unreadable > "$PERM_DIR/ur/2"
+echo unreadable > "$PERM_DIR/ur/3"
+echo unreadable > "$PERM_DIR/urd/sub/f"
+echo md > "$PERM_DIR/md/a"
+echo md > "$PERM_DIR/md/b"
+chmod 000 "$PERM_DIR/ur/1" "$PERM_DIR/urd/sub" "$PERM_DIR/md/sub"
+
+# run_perm <cmpaf arguments...>: like run, in $PERM_DIR
+run_perm () {
+  (cd "$PERM_DIR" && run "$@")
+}
+status_perm () {
+  (cd "$PERM_DIR" && status "$@")
+}
+run_err_perm () {
+  (cd "$PERM_DIR" && run_err "$@")
+}
+
+if [ -r "$PERM_DIR/ur/1" ] || [ -r "$PERM_DIR/urd/sub" ] ; then
+  why="files stay readable after chmod 000 (root, or $PERM_DIR ignores permissions)"
+  skip "unreadable file" "$why"
+  skip "unreadable directory" "$why"
+  skip "directories beyond --max-depth" "$why"
 else
-  chmod 000 tst2/ur/1
   check "unreadable file" \
-"0 tst2/ur/2
-1 tst2/ur/3" "$(run tst2/ur)"
-  check "unreadable file, -v" "" "$(run -v tst2/ur)"
-  check "unreadable file: exit status 15" "15" "$(status tst2/ur)"
+"0 ur/2
+1 ur/3" "$(run_perm ur)"
+  check "unreadable file, -v" "" "$(run_perm -v ur)"
+  check "unreadable file: exit status 15" "15" "$(status_perm ur)"
   check "unreadable file, --dont-print-open-error: exit status 15" "15" \
-    "$(status --dont-print-open-error tst2/ur)"
+    "$(status_perm --dont-print-open-error ur)"
   check "unreadable file, --dont-print-open-error: no message" "" \
-    "$(run_err --dont-print-open-error tst2/ur)"
-  chmod 644 tst2/ur/1
-  chmod 000 tst2/urd/sub
-  check "unreadable directory: exit status 15" "15" "$(status tst2/urd)"
-  chmod 755 tst2/urd/sub
-  chmod 000 tst2/md/sub
-  check "directory beyond --max-depth is not opened" "0" "$(status --max-depth 1 tst2/md)"
-  check "--max-depth 0 opens no directory" "0" "$(status --max-depth 0 tst2/md/sub)"
-  chmod 755 tst2/md/sub
+    "$(run_err_perm --dont-print-open-error ur)"
+  check "unreadable directory: exit status 15" "15" "$(status_perm urd)"
+  check "directory beyond --max-depth is not opened" "0" "$(status_perm --max-depth 1 md)"
+  check "--max-depth 0 opens no directory" "0" "$(status_perm --max-depth 0 md/sub)"
 fi
 
 # LD_PRELOAD helpers: one makes mmap() fail, so the read()-based fallback
