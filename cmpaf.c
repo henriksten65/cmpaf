@@ -1640,7 +1640,8 @@ compare_group(EntryInfo **entries, uint32_t cnt)
 }
 
 static uint32_t crc32(uint32_t crc, const void *buf, size_t size);
-static uint32_t crc32_fd(uint32_t crc, int fd, size_t size, const char *name);
+static uint32_t crc32_fd(uint32_t crc, int fd, size_t size, EntryInfo *ei);
+static TBool read_fully(int fd, void *buf, size_t len, EntryInfo *ei, off_t pos);
 
 static void
 compute_crc32(EntryInfo *ei)
@@ -1666,7 +1667,7 @@ compute_crc32(EntryInfo *ei)
         if (file_mem == MAP_FAILED)
         {
             DBGMSG("%s:%d: Couldn't map '%s'; reading it instead\n", __FILE__, __LINE__, ei->name);
-            ei->compare.crc32 = crc32_fd(0, fd, map_length, ei->name);
+            ei->compare.crc32 = crc32_fd(0, fd, map_length, ei);
         }
         else
         {
@@ -1770,7 +1771,8 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
             else
             {
                 map_i = map_whole_file(fd_i, entries[i]->size);
-                for (j = i + 1; j < cnt; ++j)
+                /* Stop if entries[i] can't be read after all (read error) */
+                for (j = i + 1; (j < cnt) && (entries[i]->compare.unreadable == FALSE); ++j)
                 {
                     DBGMSG("E %d %s\n  %d %s>\n", (int)entries[i]->partition, entries[i]->name, (int)entries[j]->partition, entries[j]->name);
                     if ((entries[j]->compare.compared_equal == TRUE) ||
@@ -1980,13 +1982,47 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
     }
 }
 
+/*
+ * Read exactly 'len' bytes (at file position 'pos', for messages).  On a
+ * read error or unexpected end of file: report it, mark 'ei' unreadable
+ * (so it is neither reported as equal nor as unique) and return FALSE.
+ */
+static TBool
+read_fully(int fd, void *buf, size_t len, EntryInfo *ei, off_t pos)
+{
+    size_t total = 0;
+
+    while (total < len)
+    {
+        ssize_t n = read(fd, (char *)buf + total, len - total);
+
+        if ((n == -1) && (errno == EINTR))
+        {
+            continue;
+        }
+        if (n <= 0)
+        {
+            g_read_error = TRUE;
+            ei->compare.unreadable = TRUE;
+            if (g_print_open_error == TRUE)
+            {
+                fprintf(stderr, "%s:%d: Error reading %s at position %llu: %s\n", __FILE__, __LINE__, ei->name,
+                        (unsigned long long)(pos + (off_t)total),
+                        (n == 0) ? "unexpected end of file" : strerror(errno));
+            }
+            return FALSE;
+        }
+        total += (size_t)n;
+    }
+    return TRUE;
+}
+
 static TBool
 compare_file_contents(int fd_i, int fd_j, EntryInfo *entry_i, EntryInfo *entry_j)
 {
     off_t size = entry_i->size;
     off_t bytes_read_total = 0;
     off_t bytes_to_read;
-    off_t bytes_actually_read;
 
     if (membuf_i == 0)
     {
@@ -2001,38 +2037,31 @@ compare_file_contents(int fd_i, int fd_j, EntryInfo *entry_i, EntryInfo *entry_j
     }
     /* fd_i is reused for several comparisons, and an earlier one may
      * have stopped anywhere in the file */
-    if ((lseek(fd_i, 0, SEEK_SET) == (off_t)-1) || (lseek(fd_j, 0, SEEK_SET) == (off_t)-1))
+    if (lseek(fd_i, 0, SEEK_SET) == (off_t)-1)
     {
         g_read_error = TRUE;
-        fprintf(stderr, "%s:%d: Couldn't seek in %s or %s -- ", __FILE__, __LINE__, entry_i->name, entry_j->name);
-        perror("lseek");
+        entry_i->compare.unreadable = TRUE;
+        fprintf(stderr, "%s:%d: Couldn't seek in %s -- %s\n", __FILE__, __LINE__, entry_i->name, strerror(errno));
+        return FALSE;
+    }
+    if (lseek(fd_j, 0, SEEK_SET) == (off_t)-1)
+    {
+        g_read_error = TRUE;
+        entry_j->compare.unreadable = TRUE;
+        fprintf(stderr, "%s:%d: Couldn't seek in %s -- %s\n", __FILE__, __LINE__, entry_j->name, strerror(errno));
         return FALSE;
     }
     while (bytes_read_total < size)
     {
         bytes_to_read = (bytes_read_total + CMP_BUF_SIZE > size) ? (size - bytes_read_total) : CMP_BUF_SIZE;
 
-        bytes_actually_read = read(fd_i, membuf_i, bytes_to_read);
-        if (bytes_actually_read != bytes_to_read)
+        if ((read_fully(fd_i, membuf_i, (size_t)bytes_to_read, entry_i, bytes_read_total) == FALSE) ||
+            (read_fully(fd_j, membuf_j, (size_t)bytes_to_read, entry_j, bytes_read_total) == FALSE))
         {
-            g_read_error = TRUE;
-            fprintf(stderr, "%s:%d: At position %lu, tried to read %lu bytes, read %lu of file %s\n",
-                    __FILE__, __LINE__, (unsigned long)bytes_read_total, (unsigned long)bytes_to_read,
-                    (unsigned long)bytes_actually_read, entry_i->name);
             return FALSE;
         }
 
-        bytes_actually_read = read(fd_j, membuf_j, bytes_to_read);
-        if (bytes_actually_read != bytes_to_read)
-        {
-            g_read_error = TRUE;
-            fprintf(stderr, "%s:%d: At position %lu, tried to read %lu bytes, read %lu of file %s\n",
-                    __FILE__, __LINE__, (unsigned long)bytes_read_total, (unsigned long)bytes_to_read,
-                    (unsigned long)bytes_actually_read, entry_j->name);
-            return FALSE;
-        }
-
-        if (memcmp(membuf_i, membuf_j, bytes_actually_read) != 0)
+        if (memcmp(membuf_i, membuf_j, (size_t)bytes_to_read) != 0)
         {
             return FALSE;
         }
@@ -2421,10 +2450,8 @@ crc32(uint32_t crc, const void *buf, size_t size)
 }
 
 uint32_t
-crc32_fd(uint32_t crc, int fd, size_t size, const char *name)
+crc32_fd(uint32_t crc, int fd, size_t size, EntryInfo *ei)
 {
-    size_t total = 0;
-
     if (size == 0)
     {
         return crc32(crc, "", 0);
@@ -2441,26 +2468,13 @@ crc32_fd(uint32_t crc, int fd, size_t size, const char *name)
         }
         g_fd_buf_len = size;
     }
-    while (total < size)
+    if (read_fully(fd, g_fd_buf, size, ei, 0) == FALSE)
     {
-        ssize_t n = read(fd, g_fd_buf + total, size - total);
-
-        if ((n == -1) && (errno == EINTR))
-        {
-            continue;
-        }
-        if (n <= 0)
-        {
-            /* The full comparison later decides; just use what we got */
-            g_read_error = TRUE;
-            fprintf(stderr, "%s:%d: For crc32, tried to read %lu bytes, read %lu of file %s\n",
-                    __FILE__, __LINE__, (unsigned long)size, (unsigned long)total, name);
-            break;
-        }
-        total += n;
+        /* 'ei' is now marked unreadable; the CRC doesn't matter */
+        return 0;
     }
 
-    return crc32(crc, g_fd_buf, total);
+    return crc32(crc, g_fd_buf, size);
 }
 
 /* Local Variables: */

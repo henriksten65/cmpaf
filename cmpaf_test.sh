@@ -555,6 +555,36 @@ int main(void)
   return 0;
 }
 EOF
+  cat > tst2/readerr.c <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <string.h>
+#include <unistd.h>
+/* read() fails with EIO on files whose name ends in "rerr/b" */
+static int bad_fd = -1;
+int open(const char *p, int f, ...)
+{
+  int (*real_open)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+  size_t n = strlen(p);
+  int fd = real_open(p, f);
+  if (n >= 6 && strcmp(p + n - 6, "rerr/b") == 0) bad_fd = fd;
+  return fd;
+}
+int open64(const char *p, int f, ...) { return open(p, f); }
+int close(int fd)
+{
+  int (*real_close)(int) = (int (*)(int))dlsym(RTLD_NEXT, "close");
+  if (fd == bad_fd) bad_fd = -1;
+  return real_close(fd);
+}
+ssize_t read(int fd, void *buf, size_t len)
+{
+  ssize_t (*real_read)(int, void *, size_t) = (ssize_t (*)(int, void *, size_t))dlsym(RTLD_NEXT, "read");
+  if (fd != -1 && fd == bad_fd) { errno = EIO; return -1; }
+  return real_read(fd, buf, len);
+}
+EOF
   cat > tst2/swapdir.c <<'EOF'
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -579,6 +609,7 @@ EOF
      $CC -shared -fPIC -o tst2/swapdir.so tst2/swapdir.c -ldl 2>/dev/null &&
      $CC -shared -fPIC -o tst2/rderr.so tst2/rderr.c -ldl 2>/dev/null &&
      $CC -shared -fPIC -o tst2/rename.so tst2/rename.c -ldl 2>/dev/null &&
+     $CC -shared -fPIC -o tst2/readerr.so tst2/readerr.c -ldl 2>/dev/null &&
      $CC -o tst2/showfds tst2/showfds.c 2>/dev/null ; then
     shims=yes
   fi
@@ -598,6 +629,20 @@ if [ $shims = yes ] ; then
   check "without mmap: empty files" \
 "0 tst2/size/e1
 1 tst2/size/e2" "$(run --min-file-size 0 --max-file-size 0 tst2/size)"
+
+  # read() fails for rerr/b (with mmap() off, so files are read)
+  mkdir -p tst2/rerr
+  echo rerr > tst2/rerr/a
+  echo rerr > tst2/rerr/b
+  echo rerr > tst2/rerr/c
+  RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/nommap.so:$PWD/tst2/readerr.so"
+  check "read error: the file is left out" \
+"0 tst2/rerr/a
+1 tst2/rerr/c" "$(run tst2/rerr)"
+  check "read error: exit status 15" "15" "$(status tst2/rerr)"
+  check "read error, -v: the file is not unique" "" "$(run -v tst2/rerr)"
+  rm tst2/rerr/c
+  check "read error, -v: its copy has no readable copy" "tst2/rerr/a" "$(run -v tst2/rerr)"
 
   RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/shrink.so"
   check "file shrinks while running: no crash, exit status 15" "15" "$(status tst2/chg)"
@@ -629,6 +674,7 @@ else
   skip "file shrinks while running" "needs Linux and a C compiler (CC=$CC)"
   skip "directory replaced by a symbolic link" "needs Linux and a C compiler (CC=$CC)"
   skip "readdir() error" "needs Linux and a C compiler (CC=$CC)"
+  skip "read error" "needs Linux and a C compiler (CC=$CC)"
   skip "--exec programs inherit no extra descriptors" "needs Linux and a C compiler (CC=$CC)"
   skip "starting directory renamed while running" "needs Linux and a C compiler (CC=$CC)"
 fi
