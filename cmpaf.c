@@ -1,4 +1,13 @@
 /*
+ * This program compares the contents of files and reports which ones
+ * have the same content.
+ *
+ * It is meant to (also) run on machines with very little memory.  And
+ * to be somewhat efficient.
+ *
+ */
+
+/*
  * TODO (not sorted):
  *  - Flag to only print unique files (i.e. some kind of "inverted" output).
  *  - When mmap fails, read files (and compare) instead.
@@ -8,7 +17,8 @@
  *  - A "test script" of some sort that checks the functionality of cmpaf.  Would be
  *    nice if it could test large files (> 2^32 bytes), files too large for mmap(),
  *    and so on...
- *  - A flag "--max-depth n"?
+ *  - Also output how much space will be deleted if all extraneous copies are removed.
+ *  - Add functionality for option '--print-summary'
  */
 
 #include <stdio.h>
@@ -27,7 +37,9 @@
 
 #include "cmpaf.h"
 
-#define PRINT_DBG_MSGS 0
+#ifndef PRINT_DBG_MSGS
+# define PRINT_DBG_MSGS 0
+#endif
 
 #if PRINT_DBG_MSGS
 # define DBGMSG(...) printf(__VA_ARGS__)
@@ -52,6 +64,7 @@
 #define ERR_OUT_OF_MEMORY_5 13
 #define ERR_OUT_OF_MEMORY_6 14
 #define ERR_READ_FILE       15
+#define ERR_PARTITIONED_CMP 16
 /* #define ERR_FILE_MATCH_CNT   9 */
 
 #if CYGWIN == 1
@@ -127,6 +140,8 @@ static TBool      g_print_open_error = TRUE;
 
 static TBool      g_print_comments = FALSE;
 
+static TBool      g_print_summary = FALSE;
+
 static uint32_t   g_total_files = 0;
 static uint32_t   g_total_dirs = 0;
 
@@ -142,6 +157,8 @@ static TBool      g_partitioned_compare = FALSE;
 static TBool      g_current_partition = 0;
 
 static TBool      g_trailing_null = FALSE;
+
+static TBool      g_invert = FALSE;
 
 /*static uint32_t   g_regex_cnt = 0; */
 /*static regex_t    g_file_match_regex[MAX_REGEX_CNT]; */
@@ -339,11 +356,21 @@ main(int argc, char *argv[])
         {
             g_print_entries_while_collecting = TRUE;
             g_print_progress = FALSE;
+            g_invert = FALSE;
         }
         else if (strcmp(argv[1], "--print-progress") == 0)
         {
             g_print_progress = TRUE;
             g_print_entries_while_collecting = FALSE;
+            g_invert = FALSE;
+        }
+        else if ((strcmp(argv[1], "-v") == 0) ||
+                 (strcmp(argv[1], "--invert-match") == 0))
+        {
+            /* Will print *files* (not links, directories or other types of entries) */
+            g_print_progress = FALSE;
+            g_print_entries_while_collecting = FALSE;
+            g_invert = TRUE;
         }
         else if (strcmp(argv[1], "--dont-print-open-error") == 0)
         {
@@ -353,13 +380,18 @@ main(int argc, char *argv[])
         {
             g_print_comments = TRUE;
         }
+        else if (strcmp(argv[1], "--print-summary") == 0)
+        {
+            g_print_summary = TRUE;
+        }
         else if (strcmp(argv[1], "--span-fs") == 0)
         {
             g_span_filesystems = TRUE;
         }
         else if (strcmp(argv[1], "--partitioned-cmp") == 0)
         {
-            fprintf(stderr, "Found '--partitioned-cmp' without any previous entries; ignoring.\n");
+            fprintf(stderr, "Found '--partitioned-cmp' without any previous entries; error.\n");
+            release_memory_and_exit(ERR_PARTITIONED_CMP);
         }
         else if ((strcmp(argv[1], "-0") == 0) ||
                  (strcmp(argv[1], "--null") == 0))
@@ -945,6 +977,16 @@ add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
                     idx = buf->st_ino % h->size; /* Must recompute the hash index too */
                 }
             }
+            else if ((type == 'f') && (g_invert == TRUE))
+            {
+                /* Entry not added to collection to compare, and
+                 * 'invert' active -> output this */
+                /* When 'g_invert' is set,
+                 * 'g_print_entries_while_collecting' and
+                 * 'g_print_progress' are both unset so there is no risk
+                 * of there being any confusing output */
+                fprintf(g_print_info_fd, "%s%s\n", path, entry_name);
+            }
         }
     }
 
@@ -1070,6 +1112,7 @@ compare_entries(void)
         total_size += h->file_cnt;
         if (total_size < old_total_size)
         {
+            /* Number of elements didn't fit in data type for 'total_size' */
             fprintf(stderr, "%s:%d: Too many entries!\n", __FILE__, __LINE__);
             release_memory_and_exit(ERR_TOO_MANY_ENTRIES);
         }
@@ -1106,13 +1149,21 @@ compare_entries(void)
         while (idx_start < total_size - 1)
         {
             idx_end = idx_start + 1;
-            while ((idx_end < total_size) && (entries[idx_end]->size == entries[idx_start]->size))
+            while ((idx_end < total_size)
+                   && (entries[idx_end]->size == entries[idx_start]->size))
             {
                 ++idx_end;
             }
             if (idx_end - idx_start > 1)
             {
                 compare_group(entries + idx_start, idx_end - idx_start);
+            }
+            else if (g_invert == TRUE)
+            {
+                /* Single file */
+                fprintf(g_print_info_fd, "%s%s\n",
+                        entries[idx_start]->path,
+                        entries[idx_start]->name);
             }
             idx_start = idx_end;
         }
@@ -1330,6 +1381,12 @@ compare_group(EntryInfo **entries, uint32_t cnt)
             if (idx_end == idx_start + 1)
             {
                 /* Only one entry with this crc32 value */
+                if (g_invert)
+                {
+                    fprintf(g_print_info_fd, "%s%s\n",
+                            entries[idx_start]->path,
+                            entries[idx_start]->name);
+                }
             }
             else
             {
@@ -1428,6 +1485,7 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                     {
                         DBGMSG("G comparing\n");
                         /* Now we have a entries[j] to compare with; make sure entries[i] is open for comparison */
+                        DBGMSG("entries[%d]->name = \"%s\"\n", j, entries[j]->name);
                         fd_j = open(entries[j]->name, O_RDONLY);
                         if (fd_j == -1)
                         {
@@ -1449,7 +1507,7 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
 
                             if ((map_i != MAP_FAILED) && (map_j != MAP_FAILED))
                             {
-                                DBGMSG(stderr, "Comparing with memcmp");
+                                DBGMSG("Comparing with memcmp");
                                 if (memcmp(map_i, map_j, entries[j]->size) == 0)
                                 {
                                     compared_equal = TRUE;
@@ -1458,7 +1516,7 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                             else
                             {
                                 /* At least one of the files couldn't be mmap'ed - do a standard file compare instead. */
-                                DBGMSG(stderr, "Using a standard file compare.\n");
+                                DBGMSG("Couldn't map at least one file: Using a standard file compare.\n");
                                 compared_equal = compare_file_contents(fd_i, fd_j, entries[i], entries[j]);
                             }
 
@@ -1499,6 +1557,7 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                         uint32_t i0;
                         uint32_t start_idx = g_partitioned_compare ? 2 : 1;
 
+//xxx
                         if (g_trailing_null)
                         {
                             for (i0 = start_idx; i0 < exec_argc; ++i0)
