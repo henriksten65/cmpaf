@@ -457,6 +457,26 @@ run_err_perm () {
   (cd "$PERM_DIR" && run_err "$@")
 }
 
+# File systems whose inode numbers can't be trusted are refused (FAT and
+# exFAT on Cygwin).  Tested with a build that treats tmpfs that way, if
+# the temporary directory is on tmpfs and cmpaf.c is here
+if [ "$(stat -f -c %T "$PERM_DIR" 2>/dev/null)" = tmpfs ] && [ -f cmpaf.c ] &&
+   [ "$(stat -f -c %T . 2>/dev/null)" != tmpfs ] &&
+   $CC -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DNOW='"test"' -DUNRELIABLE_INODE_FS='"tmpfs"' \
+       -o tst2/cmpaf-fscheck cmpaf.c 2>/dev/null ; then
+  mkdir -p "$PERM_DIR/fs"
+  echo fs > "$PERM_DIR/fs/a"
+  echo fs > "$PERM_DIR/fs/b"
+  check "unreliable inode numbers: refused, exit status 23" "23" \
+    "$(tst2/cmpaf-fscheck "$PERM_DIR/fs" >/dev/null 2>&1; echo $?)"
+  check "unreliable inode numbers: no output" "" "$(tst2/cmpaf-fscheck "$PERM_DIR/fs" 2>/dev/null)"
+  check "unreliable inode numbers: reported" "yes" \
+    "$(tst2/cmpaf-fscheck tst "$PERM_DIR/fs/a" 2>&1 >/dev/null | grep -q 'Not supported' && echo yes)"
+  check "unreliable inode numbers: other file systems work" "$(run tst)" "$(tst2/cmpaf-fscheck tst 2>/dev/null)"
+else
+  skip "unreliable inode numbers" "needs a C compiler, cmpaf.c, and a tmpfs temporary directory"
+fi
+
 if [ -r "$PERM_DIR/ur/1" ] || [ -r "$PERM_DIR/urd/sub" ] ; then
   why="files stay readable after chmod 000 (root, or $PERM_DIR ignores permissions)"
   skip "unreadable file" "$why"

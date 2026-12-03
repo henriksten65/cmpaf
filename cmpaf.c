@@ -35,6 +35,7 @@
 #include <sys/wait.h>
 #include <regex.h>
 #include <limits.h>
+#include <mntent.h>
 
 #include "cmpaf.h"
 
@@ -72,6 +73,7 @@
 #define ERR_WRITE           20 /* Exit status: output couldn't be written */
 #define ERR_EXEC_FAILED     21 /* Exit status: an --exec program failed */
 #define ERR_TOO_MANY_EQUAL  22 /* More equal files than --max-exec-params */
+#define ERR_UNRELIABLE_FS   23 /* A file system without reliable inode numbers */
 /* #define ERR_FILE_MATCH_CNT   9 */
 
 #if CYGWIN == 1
@@ -82,6 +84,21 @@ typedef struct stat hs_stat_s;
 typedef struct stat64 hs_stat_s;
 #define hs_stat_fnc lstat64
 #define hs_fstat_fnc fstat64
+#endif
+
+/*
+ * File system types (as in the mount table) whose inode numbers can't be
+ * trusted to tell files apart: the same file reached by two paths could
+ * then be reported as its own duplicate.  cmpaf refuses to work on them.
+ * On Cygwin, FAT and exFAT have no file IDs, so Cygwin makes inode numbers
+ * up from the path name.  Space-separated; may be set when compiling.
+ */
+#ifndef UNRELIABLE_INODE_FS
+# if CYGWIN == 1
+#  define UNRELIABLE_INODE_FS "vfat exfat"
+# else
+#  define UNRELIABLE_INODE_FS ""
+# endif
 #endif
 
 /* Maximum number of filename arguments to send to the command-line
@@ -198,9 +215,6 @@ static FILE      *g_print_info_fd;
 static uint8_t  *g_fd_buf = 0;
 static uint32_t  g_fd_buf_len = 0;
 
-#if CYGWIN == 1
-static uint32_t   g_dummy_ino_nr = 0;
-#endif
 
 static void release_memory_and_exit(int rv);
 static void release_memory(void);
@@ -727,12 +741,11 @@ print_usage_and_exit(const char *progname, int rv)
     printf("    | xargs -0 -o rm -i\n");
     printf("  which will remove all files from 'working_folder' that have been copied into one\n");
     printf("  of the master folders.  Beware; comparison is based on contents, not name.\n");
-#if CYGWIN == 1
-    printf("\n  N.B.: On Windows, there is no check that the files compared aren't actually the\n");
-    printf("  same files; i.e.\n");
-    printf("      cmpaf . .\n");
-    printf("  will match all files twice.  Potentially very dangerous.\n");
-#endif
+    if (UNRELIABLE_INODE_FS[0] != '\0')
+    {
+        printf("\n  Files on these file system types are refused (exit status %d), as their\n", ERR_UNRELIABLE_FS);
+        printf("  inode numbers can't tell files apart: %s\n", UNRELIABLE_INODE_FS);
+    }
 
 #define xstr(s) str(s)
 #define str(s) #s
@@ -868,21 +881,14 @@ depth_allows_entries(uint32_t depth)
 
 /*
  * Is the directory we opened the one lstat() saw?  If not, it was
- * replaced (e.g. by a symbolic link) in between.  On Cygwin, hs_lstat()
- * makes up inode numbers, so only the device can be checked.
+ * replaced (e.g. by a symbolic link) in between.
  */
 static TBool
 same_directory(const hs_stat_s *opened, const hs_stat_s *expected)
 {
-    if (!S_ISDIR(opened->st_mode) || (opened->st_dev != expected->st_dev))
-    {
-        return FALSE;
-    }
-#if CYGWIN == 1
-    return TRUE;
-#else
-    return (opened->st_ino == expected->st_ino) ? TRUE : FALSE;
-#endif
+    return (S_ISDIR(opened->st_mode) &&
+            (opened->st_dev == expected->st_dev) &&
+            (opened->st_ino == expected->st_ino)) ? TRUE : FALSE;
 }
 
 /*
@@ -1051,7 +1057,8 @@ typedef struct HashTableRoot_s
     EntryInfo **entries;
 } HashTableRoot;
 
-static HashTableRoot *get_hash_table(dev_t dev);
+static HashTableRoot *get_hash_table(dev_t dev, const char *entry_name);
+static void check_inode_reliability(const char *entry_name);
 
 /*
  * The file name without directories: command-line arguments ('path' ==
@@ -1106,7 +1113,7 @@ add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
     }
     if (type != '?')
     {
-        HashTableRoot *h = get_hash_table(buf->st_dev);
+        HashTableRoot *h = get_hash_table(buf->st_dev, entry_name);
         uint32_t idx = buf->st_ino % h->size;
 #if 0
         TBool include_entry;
@@ -1234,8 +1241,13 @@ hash_deinit(void)
     }
 }
 
+/*
+ * The hash table for device 'dev'; created (after checking that the file
+ * system's inode numbers can be trusted) when 'entry_name', in the
+ * current directory, is the first entry seen on it.
+ */
 static HashTableRoot *
-get_hash_table(dev_t dev)
+get_hash_table(dev_t dev, const char *entry_name)
 {
     if ((lastHashTableRoot == 0) || (lastHashTableRoot->dev != dev))
     {
@@ -1248,6 +1260,8 @@ get_hash_table(dev_t dev)
         if (hashInfo == 0)
         {
             uint32_t i;
+
+            check_inode_reliability(entry_name);
 
             hashInfo = (HashTableRoot *)malloc(sizeof(HashTableRoot));
             if (hashInfo == 0)
@@ -2341,16 +2355,85 @@ print_unique_entry(const EntryInfo *ei, TBool name_is_full)
 static int
 hs_lstat(const char *path, hs_stat_s *buf)
 {
-    int rv = hs_stat_fnc(path, buf);
+    return hs_stat_fnc(path, buf);
+}
 
-#if CYGWIN == 1
-    if (rv == 0)
+/*
+ * Exit with an error if 'entry_name' (relative to the current directory)
+ * is on a file system listed in UNRELIABLE_INODE_FS.  Called once for
+ * each device.
+ */
+static void
+check_inode_reliability(const char *entry_name)
+{
+    const char *unreliable = UNRELIABLE_INODE_FS;
+    char *real_path;
+    FILE *mounts;
+    struct mntent *m;
+    size_t best_len = 0;
+    char *best_type = 0;
+
+    if (unreliable[0] == '\0')
     {
-        buf->st_ino = g_dummy_ino_nr;
-        ++g_dummy_ino_nr;
+        return;
     }
-#endif
-    return rv;
+    real_path = realpath(entry_name, NULL);
+    mounts = setmntent(MOUNTED, "r");
+    if ((real_path == 0) || (mounts == 0))
+    {
+        /* Can't tell: say so, but go on */
+        fprintf(stderr, "cmpaf: Warning: couldn't check the file system type of '%s'\n", entry_name);
+        free(real_path);
+        if (mounts != 0)
+        {
+            endmntent(mounts);
+        }
+        return;
+    }
+    /* The mount point that is the longest prefix of the path */
+    while ((m = getmntent(mounts)) != 0)
+    {
+        size_t len = strlen(m->mnt_dir);
+
+        while ((len > 1) && (m->mnt_dir[len - 1] == '/'))
+        {
+            --len;
+        }
+        if ((strncmp(real_path, m->mnt_dir, len) == 0) &&
+            ((len == 1) || (real_path[len] == '/') || (real_path[len] == '\0')) &&
+            ((best_type == 0) || (len >= best_len)))
+        {
+            free(best_type);
+            best_type = strdup(m->mnt_type);
+            best_len = len;
+        }
+    }
+    endmntent(mounts);
+    if (best_type != 0)
+    {
+        /* Is it in the space-separated list? */
+        size_t type_len = strlen(best_type);
+        const char *p = unreliable;
+
+        while (*p != '\0')
+        {
+            size_t word_len = strcspn(p, " ");
+
+            if ((word_len == type_len) && (strncmp(p, best_type, word_len) == 0))
+            {
+                fprintf(stderr, "cmpaf: '%s' is on a %s file system, whose inode numbers can't tell files\n"
+                        "apart (the same file could be reported as its own duplicate).  Not supported.\n",
+                        real_path, best_type);
+                free(best_type);
+                free(real_path);
+                release_memory_and_exit(ERR_UNRELIABLE_FS);
+            }
+            p += word_len;
+            p += strspn(p, " ");
+        }
+    }
+    free(best_type);
+    free(real_path);
 }
 
 /* ------------------------------------------------------------------------ */
