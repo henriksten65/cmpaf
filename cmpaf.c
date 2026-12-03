@@ -32,7 +32,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/mman.h>
-#include <wait.h>
+#include <sys/wait.h>
 #include <regex.h>
 
 #include "cmpaf.h"
@@ -65,6 +65,8 @@
 #define ERR_OUT_OF_MEMORY_6 14
 #define ERR_READ_FILE       15
 #define ERR_PARTITIONED_CMP 16
+#define ERR_OUT_OF_MEMORY_7 17
+#define ERR_CHDIR           18
 /* #define ERR_FILE_MATCH_CNT   9 */
 
 #if CYGWIN == 1
@@ -107,7 +109,9 @@ typedef struct EntryInfoCollect_s
 typedef struct EntryInfoCompare_s
 {
     uint32_t crc32;
-    uint32_t compared_equal : 1;
+    uint32_t compared_equal : 1; /* Equal to an earlier entry; skip it as 'i' */
+    uint32_t has_match : 1;      /* Equal to at least one other entry */
+    uint32_t unreadable : 1;     /* Couldn't be opened/read */
 } EntryInfoCompare;
 
 typedef struct EntryInfo_s
@@ -127,7 +131,8 @@ typedef struct EntryInfo_s
 static char      *original_dir = 0;
 
 static char      *g_exec_prog = 0;
-static char     **g_argv;
+static char     **g_argv = 0;
+static uint32_t   g_argv_cap = 0;
 
 static TBool      g_check_max_depth = FALSE;
 static uint32_t   g_max_depth = 0;
@@ -189,6 +194,9 @@ static TBool compare_file_contents(int fd_i, int fd_j,
                                    EntryInfo *entry_i, EntryInfo *entry_j);
 static void file_size_readable_init(void);
 static int  hs_lstat(const char *path, hs_stat_s *buf);
+static void chdir_or_exit(const char *dir);
+static void ensure_argv_capacity(uint32_t cap);
+static void print_unique_entry(const EntryInfo *ei, TBool name_is_full);
 
 int
 main(int argc, char *argv[])
@@ -302,6 +310,12 @@ main(int argc, char *argv[])
                     fprintf(stderr, "Expected an unsigned integer to '--max-exec-params', got: %s\n", argv[2]);
                     release_memory_and_exit(ERR_MAX_EXEC_PARAMS);
                 }
+                if (g_max_execv_parameters < 3)
+                {
+                    /* Program name plus at least two equal files */
+                    fprintf(stderr, "'--max-exec-params' must be at least 3, got: %s\n", argv[2]);
+                    release_memory_and_exit(ERR_MAX_EXEC_PARAMS);
+                }
                 --argc;
                 ++argv;
             }
@@ -339,7 +353,7 @@ main(int argc, char *argv[])
                 if (*p != '\0')
                 {
                     fprintf(stderr, "Expected an unsigned integer to '--max-file-size', got: %s\n", argv[2]);
-                    release_memory_and_exit(ERR_MIN_FILE_SIZE);
+                    release_memory_and_exit(ERR_MAX_FILE_SIZE);
                 }
                 g_check_max_file_size = TRUE;
                 --argc;
@@ -348,7 +362,7 @@ main(int argc, char *argv[])
             else
             {
                 fprintf(stderr, "Expected an argument to '--max-file-size'\n");
-                release_memory_and_exit(ERR_MIN_FILE_SIZE);
+                release_memory_and_exit(ERR_MAX_FILE_SIZE);
             }
         }
         else if ((strcmp(argv[1], "-p") == 0) ||
@@ -414,7 +428,11 @@ main(int argc, char *argv[])
     {
         g_print_info_fd = stderr;
     }
-    g_argv = malloc((g_max_execv_parameters + 1) * sizeof(char *));
+    if ((g_invert == TRUE) && (g_exec_prog != 0))
+    {
+        fprintf(stderr, "'--invert-match' can't be combined with '--exec'\n");
+        release_memory_and_exit(ERR_EXEC_PROG);
+    }
     argc -= (optind - 1);
     argv += (optind - 1);
     if (argc == 1)
@@ -454,7 +472,7 @@ main(int argc, char *argv[])
                     fprintf(g_print_info_fd, "# Collecting files in '%s'\n", argv[i]);
                 }
                 collect_entry_info_pathless(argv[i]);
-                chdir(original_dir);
+                chdir_or_exit(original_dir);
             }
         }
     }
@@ -463,7 +481,7 @@ main(int argc, char *argv[])
     {
         fprintf(g_print_info_fd, "# All file entries collected, starting to compare.\n");
     }
-    chdir(original_dir);
+    chdir_or_exit(original_dir);
     if (g_print_progress == TRUE)
     {
         fprintf(g_print_info_fd, "f %u / d %u   \n", g_total_files, g_total_dirs);
@@ -537,11 +555,17 @@ print_usage_and_exit(const char *progname)
     printf("        to 'progname' (as in \"cmpaf -x rm -i\").\n");
     printf("\n");
     printf("  --max-exec-params n\n");
-    printf("        The maximum number of arguments to 'progname' for -x.  Default %u\n", g_max_execv_parameters);
+    printf("        The maximum number of arguments to 'progname' for -x, counting\n");
+    printf("        'progname' itself.  At least 3.  Default %u\n", g_max_execv_parameters);
     printf("\n");
     printf("  -p | --print-entries\n");
     printf("        Print the filesystem entries as they are collected.  Only files,\n");
     printf("        directories, and hard links are printed.\n");
+    printf("\n");
+    printf("  -v | --invert-match\n");
+    printf("        Instead of the groups of equal files, print the files that have no\n");
+    printf("        equal file.  With --partitioned-cmp, print the files in partition 1\n");
+    printf("        that have no equal file in partition 0.  Can't be combined with -x.\n");
     printf("\n");
     printf("  --print-progress\n");
     printf("        Print meta-info about what the program does.\n");
@@ -588,8 +612,8 @@ print_usage_and_exit(const char *progname)
     printf("Comments:\n\n");
     printf("  When recursing into a directory supplied on the command line, doesn't recurse\n");
     printf("  into other mounted filesystems \"below\" unless --span-fs has been entered.\n\n");
-    printf("  --print-entries and --print-progress are mutually exclusive, setting one will\n");
-    printf("  unset the other.\n\n");
+    printf("  --print-entries, --print-progress and --invert-match are mutually exclusive,\n");
+    printf("  setting one will unset the others.\n\n");
     printf("  Setting -0 (--null) will make --print-comments, --print-progress and\n");
     printf("  --print-entries go through stderr instead of stdout.\n\n");
     printf("  Multiple hard links will only use the first one encountered for comparisons;\n");
@@ -808,7 +832,7 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
             }
             closedir(dirp);
         }
-        chdir("..");
+        chdir_or_exit("..");
     }
 }
 
@@ -977,16 +1001,6 @@ add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
                     idx = buf->st_ino % h->size; /* Must recompute the hash index too */
                 }
             }
-            else if ((type == 'f') && (g_invert == TRUE))
-            {
-                /* Entry not added to collection to compare, and
-                 * 'invert' active -> output this */
-                /* When 'g_invert' is set,
-                 * 'g_print_entries_while_collecting' and
-                 * 'g_print_progress' are both unset so there is no risk
-                 * of there being any confusing output */
-                fprintf(g_print_info_fd, "%s%s\n", path, entry_name);
-            }
         }
     }
 
@@ -1089,6 +1103,7 @@ increase_hash_table_size(HashTableRoot *h)
 }
 
 static int compare_entries_aux(const void *a, const void *b);
+static int compare_entries_path_name(const EntryInfo *ei1, const EntryInfo *ei2);
 static void compare_group(EntryInfo **first, uint32_t cnt);
 
 static void
@@ -1109,6 +1124,7 @@ compare_entries(void)
     while (h != 0)
     {
         ++fs_count;
+        old_total_size = total_size;
         total_size += h->file_cnt;
         if (total_size < old_total_size)
         {
@@ -1125,6 +1141,11 @@ compare_entries(void)
     if (total_size > 0)
     {
         entries = (EntryInfo **)malloc(total_size * sizeof(EntryInfo *));
+        if (entries == 0)
+        {
+            fprintf(stderr, "%s:%d: Couldn't allocate room for %u entries\n", __FILE__, __LINE__, total_size);
+            release_memory_and_exit(ERR_OUT_OF_MEMORY_7);
+        }
         h = hashTableListRoot;
         while (h != 0)
         {
@@ -1146,7 +1167,7 @@ compare_entries(void)
         }
         qsort(entries, total_size, sizeof entries[0], compare_entries_aux);
         idx_start = 0;
-        while (idx_start < total_size - 1)
+        while (idx_start < total_size)
         {
             idx_end = idx_start + 1;
             while ((idx_end < total_size)
@@ -1160,10 +1181,8 @@ compare_entries(void)
             }
             else if (g_invert == TRUE)
             {
-                /* Single file */
-                fprintf(g_print_info_fd, "%s%s\n",
-                        entries[idx_start]->path,
-                        entries[idx_start]->name);
+                /* The only file with this size */
+                print_unique_entry(entries[idx_start], FALSE);
             }
             idx_start = idx_end;
         }
@@ -1201,8 +1220,9 @@ compare_entries_aux(const void *a, const void *b)
                 return 1;
             }
         }
-        /* Catch-all, sort of */
-        return 0;
+        /* Same size (and partition): order by name, so the output does
+         * not depend on directory or hash table order */
+        return compare_entries_path_name(ei1, ei2);
     }
 }
 
@@ -1329,7 +1349,10 @@ compare_group(EntryInfo **entries, uint32_t cnt)
         /* Replace old (short) filename with complete path so we don't have
          * to do it again, later */
         ei->name = fn;
+        ei->compare.crc32 = 0;
         ei->compare.compared_equal = FALSE;
+        ei->compare.has_match = FALSE;
+        ei->compare.unreadable = FALSE;
         if (g_print_comments == TRUE)
         {
             fprintf(g_print_info_fd, "#   %s\n", ei->name);
@@ -1360,18 +1383,21 @@ compare_group(EntryInfo **entries, uint32_t cnt)
         printf("\n");
 #endif
         idx_start = 0;
-        while (idx_start < cnt - 1)
+        while (idx_start < cnt)
         {
             DBGMSG("%u %s\n", entries[idx_start]->compare.crc32, entries[idx_start]->name);
             idx_end = idx_start + 1;
 #if PRINT_DBG_MSGS
             printf("cnt = %u, idx_start = %u, idx_end = %u\n", cnt, idx_start, idx_end);
             printf("entries[%u]->compare.crc32 = %u\n", idx_start, entries[idx_start]->compare.crc32);
-            if (entries[idx_end]->compare.crc32 != entries[idx_start]->compare.crc32)
+            if (idx_end < cnt)
             {
-                printf("!=");
+                if (entries[idx_end]->compare.crc32 != entries[idx_start]->compare.crc32)
+                {
+                    printf("!=");
+                }
+                printf("entries[%u]->compare.crc32 = %u\n", idx_end, entries[idx_end]->compare.crc32);
             }
-            printf("entries[%u]->compare.crc32 = %u\n", idx_end, entries[idx_end]->compare.crc32);
 #endif
             while ((idx_end < cnt) && (entries[idx_end]->compare.crc32 == entries[idx_start]->compare.crc32))
             {
@@ -1381,11 +1407,9 @@ compare_group(EntryInfo **entries, uint32_t cnt)
             if (idx_end == idx_start + 1)
             {
                 /* Only one entry with this crc32 value */
-                if (g_invert)
+                if ((g_invert == TRUE) && (entries[idx_start]->compare.unreadable == FALSE))
                 {
-                    fprintf(g_print_info_fd, "%s%s\n",
-                            entries[idx_start]->path,
-                            entries[idx_start]->name);
+                    print_unique_entry(entries[idx_start], TRUE);
                 }
             }
             else
@@ -1398,7 +1422,7 @@ compare_group(EntryInfo **entries, uint32_t cnt)
 }
 
 static uint32_t crc32(uint32_t crc, const void *buf, size_t size);
-static uint32_t crc32_fd(uint32_t crc, int fd, size_t size);
+static uint32_t crc32_fd(uint32_t crc, int fd, size_t size, const char *name);
 
 static void
 compute_crc32(EntryInfo *ei)
@@ -1407,9 +1431,16 @@ compute_crc32(EntryInfo *ei)
     void *file_mem;
     uint32_t map_length = (ei->size > 8192) ? 8192 : ei->size;
 
+    ei->compare.crc32 = 0;
+    if (map_length == 0)
+    {
+        /* Empty file (only with '--min-file-size 0'); mmap() can't map 0 bytes */
+        return;
+    }
     fd = open(ei->name, O_RDONLY);
     if (fd == -1)
     {
+        ei->compare.unreadable = TRUE;
         if (g_print_open_error == TRUE)
         {
             fprintf(stderr, "%s:%d: Error: Couldn't open '%s' for reading\n", __FILE__, __LINE__, ei->name);
@@ -1420,11 +1451,8 @@ compute_crc32(EntryInfo *ei)
         file_mem = mmap(NULL, map_length, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, fd, 0);
         if (file_mem == MAP_FAILED)
         {
-            if (g_print_open_error == TRUE)
-            {
-                fprintf(stderr, "%s:%d: Error: Couldn't map '%s' for reading\n", __FILE__, __LINE__, ei->name);
-            }
-            ei->compare.crc32 = crc32_fd(0, fd, map_length);
+            DBGMSG("%s:%d: Couldn't map '%s'; reading it instead\n", __FILE__, __LINE__, ei->name);
+            ei->compare.crc32 = crc32_fd(0, fd, map_length, ei->name);
         }
         else
         {
@@ -1445,12 +1473,18 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
     int fd_j;
     void *map_j;
     uint32_t exec_argc;
+    /* With --exec, the number of arguments is limited by
+     * '--max-exec-params'; otherwise all equal files are printed */
+    uint32_t max_args = (g_exec_prog != 0) ? g_max_execv_parameters : cnt + 1;
 
+    ensure_argv_capacity(max_args + 1);
     for (i = 0; i < cnt - 1; ++i)
     {
-        if (entries[i]->compare.compared_equal == TRUE)
+        if ((entries[i]->compare.compared_equal == TRUE) ||
+            (entries[i]->compare.unreadable == TRUE))
         {
-            /* Skip this - it has already been compared equal to some earlier entry */
+            /* Skip this - it has already been compared equal to some
+             * earlier entry, or it couldn't be opened */
         }
         else
         {
@@ -1462,9 +1496,10 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
             fd_i = open(entries[i]->name, O_RDONLY);
             if (fd_i == -1)
             {
+                entries[i]->compare.unreadable = TRUE;
                 if (g_print_open_error == TRUE)
                 {
-                    fprintf(stderr, "%s:%d: Error: open failed, errno = %d on %s vs %s -- ", __FILE__, __LINE__, errno, entries[i]->name, entries[j]->name);
+                    fprintf(stderr, "%s:%d: Error: open failed, errno = %d on %s -- ", __FILE__, __LINE__, errno, entries[i]->name);
                     perror("open");
                 }
             }
@@ -1475,9 +1510,11 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                 {
                     DBGMSG("E %d %s\n  %d %s>\n", (int)entries[i]->partition, entries[i]->name, (int)entries[j]->partition, entries[j]->name);
                     if ((entries[j]->compare.compared_equal == TRUE) ||
+                        (entries[j]->compare.unreadable == TRUE) ||
                         (g_partitioned_compare && (entries[i]->partition == entries[j]->partition)))
                     {
                         /* Skip this - it has already been compared equal to some earlier entry, */
+                        /* or it couldn't be opened, */
                         /* *or* we are doing a partitioned comparison and these are both in the same partition */
                         DBGMSG("F skipped\n");
                     }
@@ -1489,9 +1526,10 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                         fd_j = open(entries[j]->name, O_RDONLY);
                         if (fd_j == -1)
                         {
+                            entries[j]->compare.unreadable = TRUE;
                             if (g_print_open_error == TRUE)
                             {
-                                fprintf(stderr, "%s:%d: Error: open failed, errno = %d on %s vs %s\n", __FILE__, __LINE__, errno, entries[j]->name, entries[i]->name);
+                                fprintf(stderr, "%s:%d: Error: open failed, errno = %d on %s vs %s -- ", __FILE__, __LINE__, errno, entries[j]->name, entries[i]->name);
                                 perror("open");
                             }
                         }
@@ -1500,6 +1538,7 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                             TBool compared_equal = FALSE;
 
                             /* Now (fd_i != -1) && (fd_j != -1) */
+                            map_j = MAP_FAILED;
                             if (map_i != MAP_FAILED)
                             {
                                 map_j = mmap(NULL, entries[j]->size, PROT_READ, MAP_PRIVATE | MAP_NORESERVE, fd_j, 0);
@@ -1507,7 +1546,7 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
 
                             if ((map_i != MAP_FAILED) && (map_j != MAP_FAILED))
                             {
-                                DBGMSG("Comparing with memcmp");
+                                DBGMSG("Comparing with memcmp\n");
                                 if (memcmp(map_i, map_j, entries[j]->size) == 0)
                                 {
                                     compared_equal = TRUE;
@@ -1525,9 +1564,11 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                                 DBGMSG("H - compared equal\n");
                                 /* Same code as the other 'file contents' compare */
                                 entries[j]->compare.compared_equal = TRUE;
+                                entries[j]->compare.has_match = TRUE;
+                                entries[i]->compare.has_match = TRUE;
                                 if (!g_partitioned_compare || (entries[j]->partition == 1))
                                 {
-                                    if (exec_argc < g_max_execv_parameters)
+                                    if (exec_argc < max_args)
                                     {
                                         g_argv[exec_argc] = entries[j]->name;
                                         ++exec_argc;
@@ -1550,19 +1591,18 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                 }
                 close(fd_i);
 
-                if (exec_argc > 2)
+                if ((exec_argc > 2) && (g_invert == FALSE))
                 {
                     if (g_exec_prog == 0)
                     {
                         uint32_t i0;
                         uint32_t start_idx = g_partitioned_compare ? 2 : 1;
 
-//xxx
                         if (g_trailing_null)
                         {
                             for (i0 = start_idx; i0 < exec_argc; ++i0)
                             {
-                                printf("%s%c", g_argv[i0], g_trailing_null ? '\0' : '\n');
+                                printf("%s%c", g_argv[i0], '\0');
                             }
                         }
                         else
@@ -1600,24 +1640,48 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                         }
                         argv[0] = g_exec_prog;
                         argv[exec_argc] = 0;
-                        if ((child_pid = fork()) == 0)
+                        /* Don't let the child inherit (and later repeat) buffered output */
+                        fflush(NULL);
+                        child_pid = fork();
+                        if (child_pid == -1)
+                        {
+                            fprintf(stderr, "%s:%d: fork failed -- ", __FILE__, __LINE__);
+                            perror("fork");
+                        }
+                        else if (child_pid == 0)
                         {
                             execvp(argv[0], argv);
-                            fprintf(stderr, "%s:%d: execv failed!\n", __FILE__, __LINE__);
+                            fprintf(stderr, "%s:%d: execvp of '%s' failed -- ", __FILE__, __LINE__, argv[0]);
+                            perror("execvp");
+                            /* Must not return into the parent's code */
+                            _exit(127);
                         }
                         else
                         {
-                            pid_t tpid;
-
-                            /* TBD: Read 'http://stackoverflow.com/questions/742413/return-code-when-os-kills-your-process/747819#747819' and modify */
-                            /* this code so it will handle failing exec more properly */
-                            while ((tpid = wait(&child_status)) != child_pid)
+                            while (waitpid(child_pid, &child_status, 0) == -1)
                             {
-                                fprintf(stderr, "%s:%d: strange internal misbehaviour in execvp - tpid = %u\n", __FILE__, __LINE__, (uint32_t)tpid);
+                                if (errno != EINTR)
+                                {
+                                    fprintf(stderr, "%s:%d: waitpid failed -- ", __FILE__, __LINE__);
+                                    perror("waitpid");
+                                    break;
+                                }
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+    if (g_invert == TRUE)
+    {
+        /* Print the files that didn't compare equal to any other file */
+        for (i = 0; i < cnt; ++i)
+        {
+            if ((entries[i]->compare.has_match == FALSE) &&
+                (entries[i]->compare.unreadable == FALSE))
+            {
+                print_unique_entry(entries[i], TRUE);
             }
         }
     }
@@ -1641,6 +1705,14 @@ compare_file_contents(int fd_i, int fd_j, EntryInfo *entry_i, EntryInfo *entry_j
                     __FILE__, __LINE__, (unsigned long)(2 * CMP_BUF_SIZE));
             release_memory_and_exit(ERR_OUT_OF_MEMORY_5);
         }
+    }
+    /* fd_i is reused for several comparisons, and an earlier one may
+     * have stopped anywhere in the file */
+    if ((lseek(fd_i, 0, SEEK_SET) == (off_t)-1) || (lseek(fd_j, 0, SEEK_SET) == (off_t)-1))
+    {
+        fprintf(stderr, "%s:%d: Couldn't seek in %s or %s -- ", __FILE__, __LINE__, entry_i->name, entry_j->name);
+        perror("lseek");
+        return FALSE;
     }
     while (bytes_read_total < size)
     {
@@ -1706,33 +1778,44 @@ mem_deinit(void)
     memBlockRoot = 0;
 }
 
-static void *mem_alloc(uint32_t len);
+static void *mem_alloc(uint32_t len, uint32_t align);
 
 static EntryInfo *
 mem_alloc_EntryInfo(void)
 {
-    return (EntryInfo *)mem_alloc(sizeof(EntryInfo));
+    return (EntryInfo *)mem_alloc(sizeof(EntryInfo), _Alignof(EntryInfo));
 }
 
 #if 0
 static EntryInfo *
 mem_alloc_EntryInfo_n(uint32_t cnt)
 {
-    return (EntryInfo *)mem_alloc(cnt * sizeof(EntryInfo));
+    return (EntryInfo *)mem_alloc(cnt * sizeof(EntryInfo), _Alignof(EntryInfo));
 }
 #endif
 
 static char *
 mem_alloc_string(uint32_t len)
 {
-    return (char *)mem_alloc(len);
+    return (char *)mem_alloc(len, 1);
 }
 
+/*
+ * 'align' must be a power of two.  New blocks come from malloc() and are
+ * suitably aligned for any type.
+ */
 static void *
-mem_alloc(uint32_t len)
+mem_alloc(uint32_t len, uint32_t align)
 {
     void *rv = 0;
 
+    if (memBlockRoot != 0)
+    {
+        /* Pad so the returned memory is aligned (a struct may follow a string) */
+        uint32_t aligned_used = (memBlockRoot->used + align - 1) & ~(align - 1);
+
+        memBlockRoot->used = (aligned_used > memBlockRoot->size) ? memBlockRoot->size : aligned_used;
+    }
     if ((memBlockRoot == 0) || (memBlockRoot->used + len > memBlockRoot->size))
     {
         MemBlock *newMemBlock = (MemBlock *)malloc(sizeof(MemBlock));
@@ -1766,7 +1849,7 @@ mem_alloc(uint32_t len)
         fprintf(stderr, "%s:%d: Failed to allocate %u bytes of memory from memory block!\n", __FILE__, __LINE__, len);
         release_memory_and_exit(ERR_OUT_OF_MEMORY_3);
     }
-    rv = memBlockRoot->mem_block + memBlockRoot->used;
+    rv = (char *)memBlockRoot->mem_block + memBlockRoot->used;
     memBlockRoot->used += len;
 
     return rv;
@@ -1844,6 +1927,63 @@ file_size_readable(off_t size)
     sprintf(buf, "%llu B", (unsigned long long)size);
 
     return buf;
+}
+
+static void
+chdir_or_exit(const char *dir)
+{
+    if (chdir(dir) != 0)
+    {
+        fprintf(stderr, "%s:%d: Error: Couldn't chdir to '%s' -- ", __FILE__, __LINE__, dir);
+        perror("chdir");
+        release_memory_and_exit(ERR_CHDIR);
+    }
+}
+
+static void
+ensure_argv_capacity(uint32_t cap)
+{
+    if (cap > g_argv_cap)
+    {
+        char **p = realloc(g_argv, cap * sizeof(char *));
+
+        if (p == 0)
+        {
+            fprintf(stderr, "%s:%d: Couldn't allocate room for %u arguments\n", __FILE__, __LINE__, cap);
+            release_memory_and_exit(ERR_OUT_OF_MEMORY_7);
+        }
+        g_argv = p;
+        g_argv_cap = cap;
+    }
+}
+
+/*
+ * Print a file that has no equal file (for --invert-match).  With
+ * 'name_is_full', 'ei->name' already includes the path (see
+ * compare_group()).
+ */
+static void
+print_unique_entry(const EntryInfo *ei, TBool name_is_full)
+{
+    char term = g_trailing_null ? '\0' : '\n';
+
+    if (g_partitioned_compare && (ei->partition != 1))
+    {
+        /* Only files in partition 1 are of interest */
+        return;
+    }
+    if ((name_is_full == TRUE) || (ei->path == 0) || (ei->path[0] == '\0'))
+    {
+        printf("%s%c", ei->name, term);
+    }
+    else if (ei->path[strlen(ei->path) - 1] == '/')
+    {
+        printf("%s%s%c", ei->path, ei->name, term);
+    }
+    else
+    {
+        printf("%s/%s%c", ei->path, ei->name, term);
+    }
 }
 
 static int
@@ -1966,19 +2106,18 @@ crc32(uint32_t crc, const void *buf, size_t size)
 }
 
 uint32_t
-crc32_fd(uint32_t crc, int fd, size_t size)
+crc32_fd(uint32_t crc, int fd, size_t size, const char *name)
 {
-	const uint8_t *p;
+    size_t total = 0;
 
+    if (size == 0)
+    {
+        return crc32(crc, "", 0);
+    }
     if (g_fd_buf_len < size)
     {
         free(g_fd_buf);
-        g_fd_buf = 0;
-    }
-    if (g_fd_buf == 0)
-    {
-        size_t bytes_actually_read;
-
+        g_fd_buf_len = 0;
         g_fd_buf = (uint8_t *)malloc(size);
         if (g_fd_buf == 0)
         {
@@ -1986,23 +2125,26 @@ crc32_fd(uint32_t crc, int fd, size_t size)
             release_memory_and_exit(ERR_OUT_OF_MEMORY_6);
         }
         g_fd_buf_len = size;
-        bytes_actually_read = read(fd, g_fd_buf, size);
-        if (bytes_actually_read != size)
+    }
+    while (total < size)
+    {
+        ssize_t n = read(fd, g_fd_buf + total, size - total);
+
+        if ((n == -1) && (errno == EINTR))
         {
-            fprintf(stderr, "%s:%d: For crc32, tried to read %lu bytes, read %lu of file\n",
-                    __FILE__, __LINE__, (unsigned long)size,
-                    (unsigned long)bytes_actually_read);
-            release_memory_and_exit(ERR_READ_FILE);
+            continue;
         }
+        if (n <= 0)
+        {
+            /* The full comparison later decides; just use what we got */
+            fprintf(stderr, "%s:%d: For crc32, tried to read %lu bytes, read %lu of file %s\n",
+                    __FILE__, __LINE__, (unsigned long)size, (unsigned long)total, name);
+            break;
+        }
+        total += n;
     }
 
-	p = g_fd_buf;
-	crc = crc ^ ~0U;
-
-	while (size--)
-		crc = crc32_tab[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
-
-	return crc ^ ~0U;
+    return crc32(crc, g_fd_buf, total);
 }
 
 /* Local Variables: */

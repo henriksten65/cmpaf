@@ -1,7 +1,10 @@
 #!/bin/sh
 
+# The program to test; override with e.g. "CMPAF=/path/to/cmpaf ./cmpaf_test.sh"
+CMPAF=${CMPAF:-./cmpaf}
+
 rm -rf tst
-mkdir -p tst/a tst/b tst/c
+mkdir -p tst/a tst/b tst/c tst_results
 
 echo "content a1" > tst/a/a_f1
 echo "content a2" > tst/a/a_f2
@@ -21,22 +24,26 @@ cp tst/b/b_f1 tst/c/
 
 cp tst/c/c_f1 tst/a/
 
-echo -n "Test 1 ... "
-./cmpaf tst > tst_results/cmpaf_1.out
-cmp --quiet tst_results/cmpaf_1.out tst_results/cmpaf_1.expected
-cmp_rv=$?
-if [ $cmp_rv -ne 0 ] ; then
-  echo "failed; look at cmpaf_1.*"
-else
-  echo "ok."
-fi
+failed=0
 
-echo -n "Test 2 ... "
-./cmpaf tst/a tst/b --partitioned-cmp tst/c > tst_results/cmpaf_2.out
-cmp --quiet tst_results/cmpaf_2.out tst_results/cmpaf_2.expected
-cmp_rv=$?
-if [ $cmp_rv -ne 0 ] ; then
-  echo "failed; look at cmpaf_2.*"
-else
-  echo "ok."
-fi
+# run_test <number> <description> <cmpaf arguments...>
+run_test () {
+  nr=$1
+  shift
+  printf "Test %s (%s) ... " "$nr" "$1"
+  shift
+  "$CMPAF" "$@" > tst_results/cmpaf_$nr.out
+  if cmp --quiet tst_results/cmpaf_$nr.out tst_results/cmpaf_$nr.expected ; then
+    echo "ok."
+  else
+    echo "failed; look at tst_results/cmpaf_$nr.*"
+    failed=1
+  fi
+}
+
+run_test 1 "equal files" tst
+run_test 2 "partitioned" tst/a tst/b --partitioned-cmp tst/c
+run_test 3 "invert" -v tst
+run_test 4 "invert, partitioned" -v tst/a tst/b --partitioned-cmp tst/c
+
+exit $failed
