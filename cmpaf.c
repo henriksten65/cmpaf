@@ -38,6 +38,9 @@
 
 #include "cmpaf.h"
 
+/* The release; git tags are named v<version> */
+#define CMPAF_VERSION "1.0"
+
 #ifndef PRINT_DBG_MSGS
 # define PRINT_DBG_MSGS 0
 #endif
@@ -276,6 +279,12 @@ main(int argc, char *argv[])
             (strcmp(argv[1], "--help") == 0))
         {
             print_usage_and_exit(progname, ERR_USAGE);
+        }
+        else if ((strcmp(argv[1], "-V") == 0) ||
+                 (strcmp(argv[1], "--version") == 0))
+        {
+            printf("cmpaf %s\n", CMPAF_VERSION);
+            release_memory_and_exit(fflush(stdout) == 0 ? 0 : ERR_WRITE);
         }
         else if ((strcmp(argv[1], "-s") == 0) ||
                  (strcmp(argv[1], "--settings") == 0) ||
@@ -675,6 +684,9 @@ print_usage_and_exit(const char *progname, int rv)
     printf("  -? | -h | --help\n");
     printf("        Print this help\n");
     printf("\n");
+    printf("  -V | --version\n");
+    printf("        Print the version of cmpaf and exit\n");
+    printf("\n");
     printf("  -s | --settings | --print-settings-and-exit\n");
     printf("        Print program settings and exit\n");
     printf("\n");
@@ -802,13 +814,14 @@ print_usage_and_exit(const char *progname, int rv)
 #define xstr(s) str(s)
 #define str(s) #s
 
-    printf("\n  Compiled at %s\n", xstr(NOW));
+    printf("\n  cmpaf %s, compiled at %s\n", CMPAF_VERSION, xstr(NOW));
     release_memory_and_exit(rv);
 }
 
 static void
 print_settings_and_exit(void)
 {
+    printf("Version: %s\n", CMPAF_VERSION);
     printf("Program to call for each group (--exec): %s\n", (g_exec_prog != 0) ? g_exec_prog : "none");
     printf("Max parameters for call of external program: %u\n", g_max_execv_parameters);
     printf("Output records end with: %s\n", (g_trailing_null == TRUE) ? "NUL (-0)" : "newline");

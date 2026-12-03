@@ -773,6 +773,14 @@ check "--partitioned-cmp with nothing after it" "16" "$(status tst --partitioned
 check "--partitioned-cmp with nothing before it (after --)" "16" "$(status -- --partitioned-cmp tst)"
 check "--partitioned-cmp twice" "16" "$(status tst/a --partitioned-cmp tst/b --partitioned-cmp tst/c)"
 check "--partitioned-cmp twice: no output" "" "$(run tst/a --partitioned-cmp tst/b --partitioned-cmp tst/c)"
+VERSION=$(sed -n 's/^#define CMPAF_VERSION "\(.*\)"$/\1/p' cmpaf.c 2>/dev/null)
+if [ -n "$VERSION" ] ; then
+  check "--version" "cmpaf $VERSION" "$($CMPAF --version)"
+  check "-V" "cmpaf $VERSION" "$($CMPAF -V)"
+  check "-s shows the version" "Version: $VERSION" "$($CMPAF -s | head -1)"
+else
+  skip "--version" "needs cmpaf.c to know the expected version"
+fi
 check "-s shows --exec and -0" "yes" \
   "$($CMPAF -0 -x echo -s | grep -q 'exec): echo' && $CMPAF -0 -s | grep -q 'NUL' && echo yes)"
 check "-- ends options" "$(run tst)" "$(run -- tst)"
