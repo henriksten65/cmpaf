@@ -254,6 +254,21 @@ check "--max-depth 1" "" "$(run --max-depth 1 tst2/depth)"
 check "--max-depth 2" \
 "0 tst2/depth/f0
 1 tst2/depth/x/f1" "$(run --max-depth 2 tst2/depth)"
+mkdir -p tst2/depth2/dir/sub
+echo depth2 > tst2/depth2/dir/sub/a
+echo depth2 > tst2/depth2/dir/sub/b
+check "--max-depth: a directory beyond it, given again as an argument" \
+"0 tst2/depth2/dir/sub/a
+1 tst2/depth2/dir/sub/b" "$(run --max-depth 1 tst2/depth2/dir tst2/depth2/dir/sub)"
+mkdir -p tst2/depth3/a/b/c
+echo depth3 > tst2/depth3/a/g1
+echo depth3 > tst2/depth3/a/b/c/f1
+check "--max-depth: a directory given again with more levels left" \
+"0 tst2/depth3/a/g1
+1 tst2/depth3/a/b/c/f1" "$(run --max-depth 2 tst2/depth3/a tst2/depth3/a/b)"
+check "--max-depth: the same in the other order" \
+"0 tst2/depth3/a/g1
+1 tst2/depth3/a/b/c/f1" "$(run --max-depth 2 tst2/depth3/a/b tst2/depth3/a)"
 
 check "unlimited depth" \
 "0 tst2/depth/f0
@@ -506,6 +521,41 @@ else
   check "--max-depth 0 opens no directory" "0" "$(status_perm --max-depth 0 md/sub)"
 fi
 
+# Paths longer than PATH_MAX (collecting uses relative names, comparing
+# opens them in pieces), and nesting deeper than the stack size allows
+# (STACK_BYTES_PER_LEVEL in cmpaf.c is 2048: 'ulimit -s 256' allows 128
+# levels).  In $PERM_DIR, outside the source tree.
+long_name=$(printf '%0200d' 0 | tr 0 n)
+mkdir "$PERM_DIR/long" "$PERM_DIR/deep"
+# Built bottom-up ('cd' in some shells fails beyond PATH_MAX)
+if (cd "$PERM_DIR/long" && mkdir c && echo long > c/f1 && echo long > c/f2 && i=0 &&
+    while [ $i -lt 25 ] ; do mkdir t && mv c "t/$long_name" && mv t c || exit 1 ; i=$((i + 1)) ; done) 2>/dev/null ; then
+  check "path longer than PATH_MAX: compared" "2" "$(run_perm long | wc -l | tr -d ' ')"
+  check "path longer than PATH_MAX: exit status 0" "0" "$(status_perm long)"
+else
+  skip "path longer than PATH_MAX" "couldn't create it"
+fi
+(cd "$PERM_DIR/deep" && i=0 &&
+ while [ $i -lt 200 ] ; do mkdir d && cd d || exit 1 ; i=$((i + 1)) ; done &&
+ echo deep > f1 && echo deep > f2)
+check "nesting within the stack size: compared" "2" "$(run_perm deep | wc -l | tr -d ' ')"
+if [ "$( (ulimit -s 256 && ulimit -s) 2>/dev/null)" = 256 ] ; then
+  check "nesting deeper than the stack allows: exit status 15" "15" "$(ulimit -s 256 && status_perm deep)"
+  check "nesting deeper than the stack allows: reported" "yes" \
+    "$( (ulimit -s 256 && run_err_perm deep) | grep -q 'levels deep' && echo yes)"
+  deep_128=deep$(printf '/d%.0s' $(seq 128))
+  check "nesting too deep, its directory given again as an argument: compared" "2" \
+    "$( (ulimit -s 256 && run_perm deep "$deep_128") | wc -l | tr -d ' ')"
+  # 130 levels: too deep from deep130, not from deep130/d/d/d (127 levels)
+  (mkdir "$PERM_DIR/deep130" && cd "$PERM_DIR/deep130" && i=0 &&
+   while [ $i -lt 130 ] ; do mkdir d && cd d || exit 1 ; i=$((i + 1)) ; done &&
+   echo deep > f1 && echo deep > f2)
+  check "nesting too deep, an ancestor given again as an argument: compared" "2" \
+    "$( (ulimit -s 256 && run_perm deep130 deep130/d/d/d) | wc -l | tr -d ' ')"
+else
+  skip "nesting deeper than the stack allows" "'ulimit -s 256' not possible here"
+fi
+
 # LD_PRELOAD helpers: one makes mmap() fail, so the read()-based fallback
 # code is used; one truncates a file after it has been collected
 shims=no
@@ -657,7 +707,88 @@ int open(const char *p, int f, ...)
 }
 int open64(const char *p, int f, ...) { return open(p, f); }
 EOF
+  cat > tst2/swapparent.c <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+/* Replace directory dir2 by a symbolic link to dir1 just before cmpaf
+ * opens dir2/f for comparing (dir2/f would then be dir1/f) */
+int open(const char *p, int f, ...)
+{
+  static int done;
+  int (*real_open)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+  if (!done && strcmp(p, "dir2/f") == 0) {
+    done = 1;
+    if (rename("dir2", "dir2.old") != 0 || symlink("dir1", "dir2") != 0) return -1;
+  }
+  return real_open(p, f);
+}
+int open64(const char *p, int f, ...) { return open(p, f); }
+EOF
+  cat > tst2/truncmap.c <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <unistd.h>
+/* Empty the file behind the first mmap() of $TRUNC_LEN bytes right after
+ * it is mapped: reading the mapping then raises SIGBUS.  (mmap() may be
+ * called before the environment is set up, e.g. by sanitizers) */
+void *mmap(void *a, size_t l, int p, int f, int fd, off_t o)
+{
+  static int done;
+  void *(*real)(void *, size_t, int, int, int, off_t) =
+    (void *(*)(void *, size_t, int, int, int, off_t))dlsym(RTLD_NEXT, "mmap");
+  void *r = real(a, l, p, f, fd, o);
+  const char *len = getenv("TRUNC_LEN");
+  if (!done && len != 0 && r != MAP_FAILED && l == (size_t)atol(len)) {
+    char path[64];
+    done = 1;
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    if (truncate(path, 0) != 0) return MAP_FAILED;
+  }
+  return r;
+}
+void *mmap64(void *a, size_t l, int p, int f, int fd, off_t o) { return mmap(a, l, p, f, fd, o); }
+EOF
+  cat > tst2/readerrlate.c <<'EOF'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <errno.h>
+#include <string.h>
+#include <unistd.h>
+/* read() fails with EIO from the fourth read on, on files whose name ends
+ * in "late/a": crc (1), compared with late/b (2, 3), then with late/c */
+static int bad_fd = -1, reads;
+int open(const char *p, int f, ...)
+{
+  int (*real_open)(const char *, int, ...) = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+  size_t n = strlen(p);
+  int fd = real_open(p, f);
+  if (n >= 6 && strcmp(p + n - 6, "late/a") == 0) bad_fd = fd;
+  return fd;
+}
+int open64(const char *p, int f, ...) { return open(p, f); }
+int close(int fd)
+{
+  int (*real_close)(int) = (int (*)(int))dlsym(RTLD_NEXT, "close");
+  if (fd == bad_fd) bad_fd = -1;
+  return real_close(fd);
+}
+ssize_t read(int fd, void *buf, size_t len)
+{
+  ssize_t (*real_read)(int, void *, size_t) = (ssize_t (*)(int, void *, size_t))dlsym(RTLD_NEXT, "read");
+  if (fd != -1 && fd == bad_fd && ++reads >= 4) { errno = EIO; return -1; }
+  return real_read(fd, buf, len);
+}
+EOF
   if $CC -shared -fPIC -o tst2/nommap.so tst2/nommap.c 2>/dev/null &&
+     $CC -shared -fPIC -o tst2/swapparent.so tst2/swapparent.c -ldl 2>/dev/null &&
+     $CC -shared -fPIC -o tst2/truncmap.so tst2/truncmap.c -ldl 2>/dev/null &&
+     $CC -shared -fPIC -o tst2/readerrlate.so tst2/readerrlate.c -ldl 2>/dev/null &&
      $CC -shared -fPIC -o tst2/shrink.so tst2/shrink.c -ldl 2>/dev/null &&
      $CC -shared -fPIC -o tst2/swapdir.so tst2/swapdir.c -ldl 2>/dev/null &&
      $CC -shared -fPIC -o tst2/rderr.so tst2/rderr.c -ldl 2>/dev/null &&
@@ -722,6 +853,43 @@ if [ $shims = yes ] ; then
   RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/swapdir.so"
   check "directory replaced by a symbolic link is not followed" "" "$(run tst2/race)"
 
+  # A directory in a file's path replaced by a symbolic link to another
+  # directory: the file there must not be compared with itself
+  rm -rf tst2/sp1
+  mkdir -p tst2/sp1/dir1 tst2/sp1/dir2
+  printf AAAA > tst2/sp1/dir1/f
+  printf BBBB > tst2/sp1/dir2/f
+  RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/swapparent.so"
+  check "directory in the path replaced by a link: no group" "" "$(cd tst2/sp1 && run dir1 dir2)"
+  rm -rf tst2/sp1/dir2 ; mv tst2/sp1/dir2.old tst2/sp1/dir2
+  check "directory in the path replaced by a link: exit status 15" "15" "$(cd tst2/sp1 && status dir1 dir2)"
+
+  # A file that shrinks while it is mapped: no SIGBUS
+  mkdir -p tst2/bus tst2/bus3
+  RUN_PREFIX="env TRUNC_LEN=300000 LD_PRELOAD=$PWD/tst2/truncmap.so"
+  head -c 300000 /dev/zero > tst2/bus/a ; cp tst2/bus/a tst2/bus/b
+  check "file shrinks while mapped (compare): no crash, exit status 15" "15" "$(status tst2/bus)"
+  head -c 300000 /dev/zero > tst2/bus/a ; cp tst2/bus/a tst2/bus/b
+  check "file shrinks while mapped (compare): no group" "" "$(run tst2/bus)"
+  RUN_PREFIX="env TRUNC_LEN=8192 LD_PRELOAD=$PWD/tst2/truncmap.so"
+  for f in a b c ; do head -c 30000 /dev/zero > tst2/bus3/$f ; done
+  check "file shrinks while mapped (CRC): the others are compared" \
+"0 tst2/bus3/b
+1 tst2/bus3/c" "$(run tst2/bus3)"
+
+  # A read error in the middle of the first file of a group: the files
+  # found equal to it so far still form a group (with the file not yet
+  # compared), and the failing file is in no group
+  mkdir -p tst2/late
+  head -c 1100000 /dev/zero > tst2/late/a
+  cp tst2/late/a tst2/late/b
+  cp tst2/late/a tst2/late/c
+  RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/nommap.so:$PWD/tst2/readerrlate.so"
+  check "read error in the middle of a group's first file: the others are a group" \
+"0 tst2/late/b
+1 tst2/late/c" "$(run tst2/late)"
+  check "read error in the middle of a group's first file: -v" "" "$(run -v tst2/late)"
+
   RUN_PREFIX=
   check "--exec programs inherit no extra descriptors" "none" \
     "$(run -x "$PWD/tst2/showfds" tst/a/a_f1 tst/b/a_f1)"
@@ -747,6 +915,9 @@ else
   skip "file replaced by a FIFO or link" "needs Linux and a C compiler (CC=$CC)"
   skip "--exec programs inherit no extra descriptors" "needs Linux and a C compiler (CC=$CC)"
   skip "starting directory renamed while running" "needs Linux and a C compiler (CC=$CC)"
+  skip "directory in the path replaced by a link" "needs Linux and a C compiler (CC=$CC)"
+  skip "file shrinks while mapped" "needs Linux and a C compiler (CC=$CC)"
+  skip "read error in the middle of a group's first file" "needs Linux and a C compiler (CC=$CC)"
 fi
 
 # ------------------------------------------------------------------------
@@ -796,6 +967,8 @@ check "-p: no double slash" \
 hf tst2/hl/1" "$(run -p tst2/hl/ | grep -i '^h')"
 if [ -w /dev/full ] ; then
   check "write error (full disk): exit status 20" "20" "$($RUN_PREFIX "$CMPAF" tst > /dev/full 2>/dev/null; echo $?)"
+  check "write error, --help: exit status 20" "20" "$($RUN_PREFIX "$CMPAF" --help > /dev/full 2>/dev/null; echo $?)"
+  check "write error, -s: exit status 20" "20" "$($RUN_PREFIX "$CMPAF" -s > /dev/full 2>/dev/null; echo $?)"
 else
   skip "write error" "no /dev/full"
 fi

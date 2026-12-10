@@ -29,6 +29,9 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
+#include <signal.h>
+#include <setjmp.h>
 #include <regex.h>
 #include <limits.h>
 #include <mntent.h>
@@ -132,32 +135,25 @@ static char *membuf_j = 0;
 
 typedef enum { FALSE = 0, TRUE = 1 } TBool;
 
-typedef struct EntryInfoCollect_s
+typedef struct EntryInfo_s
 {
-    ino_t ino;
-    char type;
-} EntryInfoCollect;
-
-typedef struct EntryInfoCompare_s
-{
+    char *path;                  /* Directory part; 0 for command-line arguments */
+    char *name;                  /* Name in 'path'; the full path once name_is_full is set */
+    ino_t ino;                   /* Identity when collected: checked again when the */
+    dev_t dev;                   /* file is opened for comparison (open_unchanged()) */
+    union
+    {
+        off_t size;              /* Files */
+        uint32_t depth;          /* Directories: the depth it was traversed at */
+    };
+    struct EntryInfo_s *next;
     uint32_t crc32;
+    uint32_t partition : 1;
+    uint32_t name_is_full : 1;   /* 'name' includes the path (see compare_group()) */
     uint32_t compared_equal : 1; /* Equal to an earlier entry; skip it as 'i' */
     uint32_t has_match : 1;      /* Equal to at least one other entry */
     uint32_t unreadable : 1;     /* Couldn't be opened/read */
-} EntryInfoCompare;
-
-typedef struct EntryInfo_s
-{
-    char *path;
-    char *name;
-    union
-    {
-        EntryInfoCollect collect;
-        EntryInfoCompare compare;
-    };
-    off_t size;
-    uint32_t partition : 1;
-    struct EntryInfo_s *next;
+    char type;                   /* 'f' or 'd' */
 } EntryInfo;
 
 static char      *original_dir = 0;     /* Only used if original_dir_fd can't be opened */
@@ -169,6 +165,18 @@ static uint32_t   g_argv_cap = 0;
 
 static TBool      g_check_max_depth = FALSE;
 static uint32_t   g_max_depth = 0;
+
+/* Deepest directory nesting that is traversed: the traversal is
+ * recursive, so this keeps it within the stack size (see main()) */
+static uint32_t   g_max_nesting = 0;
+
+/* A directory was skipped for g_max_nesting: directories reached again
+ * at a smaller depth are then traversed again (see add_to_collection()) */
+static TBool      g_nesting_limit_hit = FALSE;
+
+/* Stack bytes allowed per nesting level: several times what
+ * collect_dir_info() uses (about 450 bytes, gcc -fstack-usage) */
+#define STACK_BYTES_PER_LEVEL 2048
 
 static TBool      g_print_entries_while_collecting = FALSE;
 
@@ -240,7 +248,10 @@ static void file_size_readable_init(void);
 static int  hs_lstat(const char *path, hs_stat_s *buf);
 static void return_to_original_dir(void);
 static void ensure_argv_capacity(uint32_t cap);
-static void print_unique_entry(const EntryInfo *ei, TBool name_is_full);
+static void print_unique_entry(const EntryInfo *ei);
+static void install_sigbus_handler(void);
+static TBool mapped_crc32(const void *buf, size_t n, uint32_t *crc);
+static int open_path(const char *path, int flags);
 
 int
 main(int argc, char *argv[])
@@ -251,6 +262,21 @@ main(int argc, char *argv[])
     TBool print_settings = FALSE;
 
     g_print_info_fd = stdout;
+    install_sigbus_handler();
+    {
+        struct rlimit rl;
+
+        if ((getrlimit(RLIMIT_STACK, &rl) == 0) && (rl.rlim_cur != RLIM_INFINITY))
+        {
+            g_max_nesting = (rl.rlim_cur / STACK_BYTES_PER_LEVEL > UINT32_MAX)
+                            ? UINT32_MAX : (uint32_t)(rl.rlim_cur / STACK_BYTES_PER_LEVEL);
+        }
+        else
+        {
+            /* Unlimited (or unknown): as with a 128 MiB stack */
+            g_max_nesting = (128u << 20) / STACK_BYTES_PER_LEVEL;
+        }
+    }
     mem_init();
     hash_init();
     file_size_readable_init();
@@ -815,6 +841,10 @@ print_usage_and_exit(const char *progname, int rv)
 #define str(s) #s
 
     printf("\n  cmpaf %s, compiled at %s\n", CMPAF_VERSION, xstr(NOW));
+    if ((fflush(stdout) != 0) && (rv == 0))
+    {
+        rv = ERR_WRITE;
+    }
     release_memory_and_exit(rv);
 }
 
@@ -864,7 +894,7 @@ print_settings_and_exit(void)
     DBGMSG("Default number of entries when allocating a hash table for entries on a new device: %u\n", HASH_DEFAULT_SIZE);
     DBGMSG("Default size when allocating a new memory block for fast-allocating space for our own data: %u\n", MEM_BLOCK_SIZE);
     /* printf("Maximum number of regular expressions matching filenames: %u\n", MAX_REGEX_CNT); */
-    release_memory_and_exit(ERR_SETTINGS);
+    release_memory_and_exit((fflush(stdout) == 0) ? ERR_SETTINGS : ERR_WRITE);
 }
 
 #if 0
@@ -877,9 +907,9 @@ hs_get_current_dir_name(void)
 }
 #endif
 
-static EntryInfo *add_to_collection(char *path, const char *entry_name, hs_stat_s *buf);
+static EntryInfo *add_to_collection(char *path, const char *entry_name, hs_stat_s *buf, uint32_t depth);
 static TBool depth_allows_entries(uint32_t depth);
-static void collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, uint32_t entry_name_len, uint32_t depth,
+static void collect_dir_info(const char *path, const char *entry_name, uint32_t depth,
                              const hs_stat_s *expected, int parent_fd);
 
 static dev_t g_current_dev = 0;
@@ -905,7 +935,6 @@ collect_entry_info_pathless(char *entry_name)
     }
     else
     {
-        uint32_t entry_name_len;
         EntryInfo *entryInfo;
 
         if (entry_name[0] == '-')
@@ -919,21 +948,20 @@ collect_entry_info_pathless(char *entry_name)
             strcpy(name + 2, entry_name);
             entry_name = name;
         }
-        entry_name_len = strlen(entry_name);
-
         if (!S_ISREG(buf.st_mode) && !S_ISDIR(buf.st_mode))
         {
             fprintf(stderr, "Skipping '%s': not a regular file or directory%s\n", entry_name,
                     S_ISLNK(buf.st_mode) ? " (symbolic links are not followed)" : "");
         }
-        entryInfo = add_to_collection(NULL, entry_name, &buf);
+        entryInfo = add_to_collection(NULL, entry_name, &buf, 0);
 
         g_current_dev = buf.st_dev;
         if (entryInfo != 0)
         {
-            if ((entryInfo->collect.type == 'd') && (depth_allows_entries(0) == TRUE))
+            /* A directory returned is to be traversed */
+            if (entryInfo->type == 'd')
             {
-                collect_dir_info(NULL, 0, entry_name, entry_name_len, 0, &buf, -1);
+                collect_dir_info(NULL, entry_name, 0, &buf, -1);
             }
         }
     }
@@ -966,6 +994,25 @@ dir_sep(const char *path)
 }
 
 /*
+ * "<path>/<name>" in memory from mem_alloc_string(), with the separator
+ * of dir_sep(): none if 'path' is 0, empty or ends with '/'
+ */
+static char *
+join_path(const char *path, const char *name)
+{
+    const char *sep = dir_sep(path);
+    uint32_t path_len = strlen(dir_path(path));
+    uint32_t sep_len = strlen(sep);
+    uint32_t name_len = strlen(name);
+    char *joined = mem_alloc_string(path_len + sep_len + name_len + 1);
+
+    memcpy(joined, dir_path(path), path_len);
+    memcpy(joined + path_len, sep, sep_len);
+    memcpy(joined + path_len + sep_len, name, name_len + 1);
+    return joined;
+}
+
+/*
  * Is the directory we opened the one lstat() saw?  If not, it was
  * replaced (e.g. by a symbolic link) in between.
  */
@@ -985,13 +1032,15 @@ same_directory(const hs_stat_s *opened, const hs_stat_s *expected)
  * directory itself).
  */
 static void
-collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, uint32_t entry_name_len, uint32_t depth,
+collect_dir_info(const char *path, const char *entry_name, uint32_t depth,
                  const hs_stat_s *expected, int parent_fd)
 {
-    /* Don't follow a symbolic link that replaced the directory after lstat() */
-    int dir_fd = open(entry_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int dir_fd;
     hs_stat_s opened;
 
+    /* (add_to_collection() checked --max-depth and g_max_nesting) */
+    /* Don't follow a symbolic link that replaced the directory after lstat() */
+    dir_fd = open(entry_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (dir_fd == -1)
     {
         g_read_error = TRUE;
@@ -1036,30 +1085,8 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
         {
             struct dirent *direntp;
             char *new_path;
-            uint32_t new_path_len;
 
-            if (path == 0)
-            {
-                new_path = mem_alloc_string(entry_name_len + 1);
-                memcpy(new_path, entry_name, entry_name_len + 1);
-                new_path_len = entry_name_len;
-            }
-            else
-            {
-                new_path = mem_alloc_string(path_len + 1 + entry_name_len + 1);
-                memcpy(new_path, path, path_len);
-                if ((path_len > 0) && (path[path_len - 1] == '/'))
-                {
-                    memcpy(new_path + path_len, entry_name, entry_name_len + 1);
-                    new_path_len = path_len + entry_name_len;
-                }
-                else
-                {
-                    new_path[path_len] = '/';
-                    memcpy(new_path + path_len + 1, entry_name, entry_name_len + 1);
-                    new_path_len = path_len + entry_name_len + 1;
-                }
-            }
+            new_path = join_path(path, entry_name);
             /* errno tells a readdir() error from the end of the directory */
             while ((errno = 0, direntp = readdir(dirp)) != NULL)
             {
@@ -1072,7 +1099,6 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
                 else
                 {
                     hs_stat_s buf;
-                    uint32_t new_entry_name_len = strlen(direntp->d_name);
 
                     if (hs_lstat(direntp->d_name, &buf) != 0)
                     {
@@ -1091,23 +1117,12 @@ collect_dir_info(const char *path, uint32_t path_len, const char *entry_name, ui
                         }
                         else
                         {
-                            /* Could rewrite check as 'g_check_max_depth == FALSE || (depth < g_max_depth)',
-                             * but this version is more readable; the compiler probably shortens it anyway. */
-                            if ((g_check_max_depth == FALSE) ||
-                                ((g_check_max_depth == TRUE) && (depth < g_max_depth)))
-                            {
-                                EntryInfo *entryInfo = add_to_collection(new_path, direntp->d_name, &buf);
+                            EntryInfo *entryInfo = add_to_collection(new_path, direntp->d_name, &buf, depth + 1);
 
-                                if (entryInfo != 0)
-                                {
-                                    /* Don't open directories none of whose entries
-                                     * would be collected (--max-depth) */
-                                    if ((entryInfo->collect.type == 'd') && (depth_allows_entries(depth + 1) == TRUE))
-                                    {
-                                        collect_dir_info(new_path, new_path_len, direntp->d_name, new_entry_name_len, depth + 1,
-                                                         &buf, dirfd(dirp));
-                                    }
-                                }
+                            /* A directory returned is to be traversed */
+                            if ((entryInfo != 0) && (entryInfo->type == 'd'))
+                            {
+                                collect_dir_info(new_path, direntp->d_name, depth + 1, &buf, dirfd(dirp));
                             }
                         }
                     }
@@ -1170,22 +1185,48 @@ static EntryInfo *mem_alloc_EntryInfo(void);
 static void
 print_collected(const char *tag, char type, const char *path, const char *name)
 {
-    if ((path == 0) || (path[0] == '\0'))
-    {
-        fprintf(g_print_info_fd, "%s%c %s\n", tag, type, name);
-    }
-    else if (path[strlen(path) - 1] == '/')
-    {
-        fprintf(g_print_info_fd, "%s%c %s%s\n", tag, type, path, name);
-    }
-    else
-    {
-        fprintf(g_print_info_fd, "%s%c %s/%s\n", tag, type, path, name);
-    }
+    fprintf(g_print_info_fd, "%s%c %s%s%s\n", tag, type, dir_path(path), dir_sep(path), name);
 }
 
+/*
+ * May a directory be traversed at 'depth' (that of collect_dir_info())?
+ * Within --max-depth, and within the nesting the stack size allows
+ * (reported, as the directory is then left out).
+ */
+static TBool
+may_traverse(const char *path, const char *entry_name, uint32_t depth)
+{
+    if (depth_allows_entries(depth) == FALSE)
+    {
+        return FALSE;
+    }
+    if (depth >= g_max_nesting)
+    {
+        /* Each level uses stack (and a descriptor) */
+        g_read_error = TRUE;
+        g_nesting_limit_hit = TRUE;
+        fprintf(stderr, "%s:%d: Skipping directory '%s%s%s': nested more than %u levels deep (the limit\n"
+                "comes from the stack size, 'ulimit -s')\n", __FILE__, __LINE__,
+                dir_path(path), dir_sep(path), entry_name, g_max_nesting);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/*
+ * Collect an entry (if it passes the filters).  Returns a file just
+ * collected, or a directory to traverse at 'depth'; otherwise 0: not a
+ * file or directory, filtered out, already collected (a hard link, or
+ * reached twice), or a directory that may not be traversed at 'depth'
+ * (see may_traverse()).  Such a directory isn't remembered, so it is
+ * still collected if it is reached again (e.g. as a later argument)
+ * where it may be traversed.  A directory already traversed is traversed
+ * again if it is now reached at a smaller depth and --max-depth or the
+ * nesting limit may have kept part of it from being collected (files
+ * already collected are skipped then).
+ */
 EntryInfo *
-add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
+add_to_collection(char *path, const char *entry_name, hs_stat_s *buf, uint32_t depth)
 {
     char type;
     EntryInfo *ei = 0;
@@ -1213,7 +1254,7 @@ add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
 
         ei = h->entries[idx];
 
-        while ((ei != 0) && (ei->collect.ino != buf->st_ino))
+        while ((ei != 0) && (ei->ino != buf->st_ino))
         {
             ei = ei->next;
         }
@@ -1222,11 +1263,22 @@ add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
             /* Found a hard link to something already in the table, i.e. already seen! */
             if (g_print_entries_while_collecting == TRUE)
             {
-                print_collected("H", ei->collect.type, ei->path, ei->name);
+                print_collected("H", ei->type, ei->path, ei->name);
                 print_collected("h", type, path, entry_name);
             }
-            /* Already collected: don't collect (or recurse into) it again */
-            ei = 0;
+            if (((g_check_max_depth == TRUE) || (g_nesting_limit_hit == TRUE)) &&
+                (ei->type == 'd') && (depth < ei->depth) && (depth_allows_entries(depth) == TRUE))
+            {
+                /* Traversed before, but with fewer levels left (--max-depth or
+                 * the nesting limit; otherwise a directory is traversed
+                 * completely at once) */
+                ei->depth = depth;
+            }
+            else
+            {
+                /* Already collected: don't collect (or recurse into) it again */
+                ei = 0;
+            }
         }
         else
         {
@@ -1261,35 +1313,49 @@ add_to_collection(char *path, const char *entry_name, hs_stat_s *buf)
                 }
             }
 #endif
-            /* Include current entry if it is a directory or if it is a file that fulfills the requirements we have for it */
-            if ((type == 'd')
-                || (((g_check_min_file_size == FALSE) || (buf->st_size >= g_min_file_size)) &&
+            /* Include current entry if it is a directory to descend into or if
+             * it is a file that fulfills the requirements we have for it */
+            if (((type == 'd') && (may_traverse(path, entry_name, depth) == TRUE))
+                || ((type == 'f') && (((g_check_min_file_size == FALSE) || (buf->st_size >= g_min_file_size)) &&
                     ((g_check_max_file_size == FALSE) || (buf->st_size <= g_max_file_size)) &&
-                    ((g_check_file_match == FALSE) || (regexec(&g_file_match_regex, file_name_part(path, entry_name), 0, 0, 0) == 0))))
+                    ((g_check_file_match == FALSE) || (regexec(&g_file_match_regex, file_name_part(path, entry_name), 0, 0, 0) == 0)))))
             {
                 DBGMSG("including entry %s\n", entry_name);
                 ei = mem_alloc_EntryInfo();
                 ei->path = path;
                 ei->name = mem_alloc_string(entry_name_len + 1);
                 memcpy(ei->name, entry_name, entry_name_len + 1);
-                ei->collect.ino = buf->st_ino;
-                ei->collect.type = type;
-                ei->size = buf->st_size;
+                ei->ino = buf->st_ino;
+                ei->dev = buf->st_dev;
+                ei->type = type;
+                if (type == 'd')
+                {
+                    ei->depth = depth;
+                }
+                else
+                {
+                    ei->size = buf->st_size;
+                }
+                ei->crc32 = 0;
                 ei->partition = g_current_partition;
+                ei->name_is_full = FALSE;
+                ei->compared_equal = FALSE;
+                ei->has_match = FALSE;
+                ei->unreadable = FALSE;
                 ei->next = h->entries[idx];
                 h->entries[idx] = ei;
                 ++(h->used);
-                if (ei->collect.type == 'f')
+                if (ei->type == 'f')
                 {
                     ++(h->file_cnt);
                 }
                 if (g_print_progress == TRUE)
                 {
-                    if (ei->collect.type == 'f')
+                    if (ei->type == 'f')
                     {
                         ++g_total_files;
                     }
-                    else if (ei->collect.type == 'd')
+                    else if (ei->type == 'd')
                     {
                         ++g_total_dirs;
                     }
@@ -1411,7 +1477,7 @@ increase_hash_table_size(HashTableRoot *h)
         ei1 = old_entries[old_idx];
         while (ei1 != 0)
         {
-            new_idx = ei1->collect.ino % new_size;
+            new_idx = ei1->ino % new_size;
             ei2 = ei1->next;
             ei1->next = new_entries[new_idx];
             new_entries[new_idx] = ei1;
@@ -1476,7 +1542,7 @@ compare_entries(void)
                 ei = h->entries[src_idx];
                 while (ei != 0)
                 {
-                    if (ei->collect.type == 'f')
+                    if (ei->type == 'f')
                     {
                         entries[dst_idx] = ei;
                         ++src_cnt;
@@ -1504,7 +1570,7 @@ compare_entries(void)
             else if (g_invert == TRUE)
             {
                 /* The only file with this size */
-                print_unique_entry(entries[idx_start], FALSE);
+                print_unique_entry(entries[idx_start]);
             }
             idx_start = idx_end;
         }
@@ -1556,11 +1622,11 @@ compare_entries_crc32_aux(const void *a, const void *b)
     EntryInfo *ei1 = *((EntryInfo **)a);
     EntryInfo *ei2 = *((EntryInfo **)b);
 
-    if (ei1->compare.crc32 < ei2->compare.crc32)
+    if (ei1->crc32 < ei2->crc32)
     {
         return -1;
     }
-    else if (ei1->compare.crc32 > ei2->compare.crc32)
+    else if (ei1->crc32 > ei2->crc32)
     {
         return 1;
     }
@@ -1650,33 +1716,20 @@ compare_group(EntryInfo **entries, uint32_t cnt)
         if ((ei->path == 0) || (ei->path[0] == '\0'))
         {
             fn = ei->name;
-            DBGMSG("%d: fn = %s\n", __LINE__, fn);
         }
         else
         {
-            uint32_t path_len = strlen(ei->path);
-            uint32_t name_len = strlen(ei->name) + 1;
-
-            fn = mem_alloc_string(path_len + 1 + name_len);
-            memcpy(fn, ei->path, path_len);
-            if (ei->path[path_len - 1] == '/')
-            {
-                memcpy(fn + path_len, ei->name, name_len);
-            }
-            else
-            {
-                fn[path_len] = '/';
-                memcpy(fn + path_len + 1, ei->name, name_len);
-            }
-            DBGMSG("%d: fn = %s\n", __LINE__, fn);
+            fn = join_path(ei->path, ei->name);
         }
+        DBGMSG("%d: fn = %s\n", __LINE__, fn);
         /* Replace old (short) filename with complete path so we don't have
          * to do it again, later */
         ei->name = fn;
-        ei->compare.crc32 = 0;
-        ei->compare.compared_equal = FALSE;
-        ei->compare.has_match = FALSE;
-        ei->compare.unreadable = FALSE;
+        ei->name_is_full = TRUE;
+        ei->crc32 = 0;
+        ei->compared_equal = FALSE;
+        ei->has_match = FALSE;
+        ei->unreadable = FALSE;
         if (g_print_comments == TRUE)
         {
             fprintf(g_print_info_fd, "#   %s\n", ei->name);
@@ -1690,7 +1743,6 @@ compare_group(EntryInfo **entries, uint32_t cnt)
     else
     {
         /* Start by computing the CRC32 for the first n kB of each of the files and compare only the files with the same CRC32! */
-        uint32_t i;
         uint32_t idx_start;
         uint32_t idx_end;
 
@@ -1709,31 +1761,31 @@ compare_group(EntryInfo **entries, uint32_t cnt)
         idx_start = 0;
         while (idx_start < cnt)
         {
-            DBGMSG("%u %s\n", entries[idx_start]->compare.crc32, entries[idx_start]->name);
+            DBGMSG("%u %s\n", entries[idx_start]->crc32, entries[idx_start]->name);
             idx_end = idx_start + 1;
 #if PRINT_DBG_MSGS
             printf("cnt = %u, idx_start = %u, idx_end = %u\n", cnt, idx_start, idx_end);
-            printf("entries[%u]->compare.crc32 = %u\n", idx_start, entries[idx_start]->compare.crc32);
+            printf("entries[%u]->crc32 = %u\n", idx_start, entries[idx_start]->crc32);
             if (idx_end < cnt)
             {
-                if (entries[idx_end]->compare.crc32 != entries[idx_start]->compare.crc32)
+                if (entries[idx_end]->crc32 != entries[idx_start]->crc32)
                 {
                     printf("!=");
                 }
-                printf("entries[%u]->compare.crc32 = %u\n", idx_end, entries[idx_end]->compare.crc32);
+                printf("entries[%u]->crc32 = %u\n", idx_end, entries[idx_end]->crc32);
             }
 #endif
-            while ((idx_end < cnt) && (entries[idx_end]->compare.crc32 == entries[idx_start]->compare.crc32))
+            while ((idx_end < cnt) && (entries[idx_end]->crc32 == entries[idx_start]->crc32))
             {
-                DBGMSG("%u %s/%s\n", (uint32_t)entries[idx_end]->compare.crc32, entries[idx_end]->path, entries[idx_end]->name);
+                DBGMSG("%u %s/%s\n", (uint32_t)entries[idx_end]->crc32, entries[idx_end]->path, entries[idx_end]->name);
                 ++idx_end;
             }
             if (idx_end == idx_start + 1)
             {
                 /* Only one entry with this crc32 value */
-                if ((g_invert == TRUE) && (entries[idx_start]->compare.unreadable == FALSE))
+                if ((g_invert == TRUE) && (entries[idx_start]->unreadable == FALSE))
                 {
-                    print_unique_entry(entries[idx_start], TRUE);
+                    print_unique_entry(entries[idx_start]);
                 }
             }
             else
@@ -1745,7 +1797,13 @@ compare_group(EntryInfo **entries, uint32_t cnt)
     }
 }
 
+/* Not inlined into mapped_crc32(): its variables would then live in a
+ * function that calls sigsetjmp() (gcc -Wclobbered) */
+#ifdef __GNUC__
+static uint32_t crc32(uint32_t crc, const void *buf, size_t size) __attribute__((noinline));
+#else
 static uint32_t crc32(uint32_t crc, const void *buf, size_t size);
+#endif
 static uint32_t crc32_fd(uint32_t crc, int fd, size_t size, EntryInfo *ei);
 static TBool read_fully(int fd, void *buf, size_t len, EntryInfo *ei, off_t pos);
 
@@ -1756,7 +1814,7 @@ compute_crc32(EntryInfo *ei)
     void *file_mem;
     uint32_t map_length = (ei->size > 8192) ? 8192 : ei->size;
 
-    ei->compare.crc32 = 0;
+    ei->crc32 = 0;
     if (map_length == 0)
     {
         /* Empty file (only with '--min-file-size 0'); mmap() can't map 0 bytes */
@@ -1773,23 +1831,169 @@ compute_crc32(EntryInfo *ei)
         if (file_mem == MAP_FAILED)
         {
             DBGMSG("%s:%d: Couldn't map '%s'; reading it instead\n", __FILE__, __LINE__, ei->name);
-            ei->compare.crc32 = crc32_fd(0, fd, map_length, ei);
+            ei->crc32 = crc32_fd(0, fd, map_length, ei);
         }
         else
         {
-            ei->compare.crc32 = crc32(0, file_mem, map_length);
+            TBool mapped_ok = mapped_crc32(file_mem, map_length, &ei->crc32);
+
             munmap(file_mem, map_length);
+            if (mapped_ok == FALSE)
+            {
+                /* SIGBUS: read it instead (reports what's wrong) */
+                ei->crc32 = crc32_fd(0, fd, map_length, ei);
+            }
         }
         close(fd);
     }
 }
 
 /*
+ * open() for a path that may be longer than PATH_MAX (the traversal
+ * itself works with relative names, so it collects such files): the
+ * directories in it are opened in pieces shorter than PATH_MAX.
+ */
+static int
+open_path(const char *path, int flags)
+{
+    const char *p = path;
+    int dir_fd = AT_FDCWD;
+    int fd = -1;
+    int saved_errno;
+    char *piece;
+
+    if (strlen(path) < PATH_MAX)
+    {
+        return open(path, flags);
+    }
+    piece = (char *)malloc(PATH_MAX);
+    if (piece == 0)
+    {
+        errno = ENOMEM;
+        return -1;
+    }
+    while (strlen(p) >= PATH_MAX)
+    {
+        /* The longest leading piece shorter than PATH_MAX ending before a '/' */
+        size_t n = PATH_MAX - 1;
+        int new_dir_fd;
+
+        while ((n > 0) && (p[n] != '/'))
+        {
+            --n;
+        }
+        if (n == 0)
+        {
+            errno = ENAMETOOLONG;
+            break;
+        }
+        memcpy(piece, p, n);
+        piece[n] = '\0';
+#ifdef O_PATH
+        new_dir_fd = openat(dir_fd, piece, O_PATH | O_DIRECTORY | O_CLOEXEC);
+#else
+        new_dir_fd = openat(dir_fd, piece, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#endif
+        if (dir_fd != AT_FDCWD)
+        {
+            saved_errno = errno;
+            close(dir_fd);
+            errno = saved_errno;
+        }
+        dir_fd = new_dir_fd;
+        if (dir_fd == -1)
+        {
+            break;
+        }
+        p += n;
+        while (*p == '/')
+        {
+            ++p;
+        }
+    }
+    if ((dir_fd != -1) && (strlen(p) < PATH_MAX))
+    {
+        fd = openat(dir_fd, p, flags);
+    }
+    saved_errno = errno;
+    if ((dir_fd != -1) && (dir_fd != AT_FDCWD))
+    {
+        close(dir_fd);
+    }
+    free(piece);
+    errno = saved_errno;
+    return fd;
+}
+
+/*
+ * Reading a mapping of a file that shrank (or whose disk gives a read
+ * error) raises SIGBUS.  While 'g_sigbus_armed' is set, the handler
+ * returns to the sigsetjmp() in mapped_memcmp() or mapped_crc32(), which
+ * then fail; the caller reads the files with read() instead, which tells
+ * which file is to blame (and marks it unreadable).
+ */
+static sigjmp_buf g_sigbus_env;
+static volatile sig_atomic_t g_sigbus_armed = 0;
+
+static void
+sigbus_handler(int sig)
+{
+    if (g_sigbus_armed)
+    {
+        g_sigbus_armed = 0;
+        siglongjmp(g_sigbus_env, 1);
+    }
+    /* Not ours: die as without the handler */
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static void
+install_sigbus_handler(void)
+{
+    struct sigaction sa;
+
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = sigbus_handler;
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGBUS, &sa, 0);
+}
+
+/* memcmp() of two mappings: FALSE on SIGBUS, else TRUE with '*equal' set */
+static TBool
+mapped_memcmp(const void *a, const void *b, size_t n, TBool *equal)
+{
+    if (sigsetjmp(g_sigbus_env, 1) != 0)
+    {
+        return FALSE;
+    }
+    g_sigbus_armed = 1;
+    *equal = (memcmp(a, b, n) == 0) ? TRUE : FALSE;
+    g_sigbus_armed = 0;
+    return TRUE;
+}
+
+/* crc32() of a mapping: FALSE on SIGBUS, else TRUE with '*crc' set */
+static TBool
+mapped_crc32(const void *buf, size_t n, uint32_t *crc)
+{
+    if (sigsetjmp(g_sigbus_env, 1) != 0)
+    {
+        return FALSE;
+    }
+    g_sigbus_armed = 1;
+    *crc = crc32(0, buf, n);
+    g_sigbus_armed = 0;
+    return TRUE;
+}
+
+/*
  * Open a file for comparison.  Fails (returns -1, marks the entry
- * unreadable and reports why) if it can't be opened or if its size
+ * unreadable and reports why) if it can't be opened, if it isn't the
+ * file that was collected (device and inode number) or if its size
  * changed since it was collected: comparing a file that changes under
- * us gives wrong results, and accessing a mapping past the end of a
- * file that shrank kills the program with SIGBUS.
+ * us gives wrong results.  (A file that shrinks while it is mapped is
+ * caught by the SIGBUS handler, see mapped_memcmp().)
  */
 static int
 open_unchanged(EntryInfo *ei)
@@ -1797,21 +2001,25 @@ open_unchanged(EntryInfo *ei)
     /* O_NOFOLLOW: a symbolic link that replaced the file isn't followed
      * (symbolic links are never compared).  O_NONBLOCK: opening a FIFO
      * that replaced the file must not block (it is rejected below) */
-    int fd = open(ei->name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+    int fd = open_path(ei->name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
     hs_stat_s buf;
 
     if (fd == -1)
     {
-        ei->compare.unreadable = TRUE;
+        ei->unreadable = TRUE;
         g_read_error = TRUE;
         if (g_print_open_error == TRUE)
         {
             fprintf(stderr, "%s:%d: Error: Couldn't open %s -- %s\n", __FILE__, __LINE__, ei->name, strerror(errno));
         }
     }
-    else if ((hs_fstat_fnc(fd, &buf) != 0) || !S_ISREG(buf.st_mode) || (buf.st_size != ei->size))
+    else if ((hs_fstat_fnc(fd, &buf) != 0) || !S_ISREG(buf.st_mode) || (buf.st_size != ei->size) ||
+             (buf.st_dev != ei->dev) || (buf.st_ino != ei->ino))
     {
-        ei->compare.unreadable = TRUE;
+        /* Also another file than the one collected: a directory in its
+         * path was replaced (e.g. by a symbolic link to another one), and
+         * the file could otherwise be compared with itself */
+        ei->unreadable = TRUE;
         g_read_error = TRUE;
         fprintf(stderr, "%s:%d: Skipping %s: it changed while cmpaf was running\n", __FILE__, __LINE__, ei->name);
         close(fd);
@@ -1868,8 +2076,8 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
     ensure_argv_capacity(max_args + 1);
     for (i = 0; i < cnt - 1; ++i)
     {
-        if ((entries[i]->compare.compared_equal == TRUE) ||
-            (entries[i]->compare.unreadable == TRUE))
+        if ((entries[i]->compared_equal == TRUE) ||
+            (entries[i]->unreadable == TRUE))
         {
             /* Skip this - it has already been compared equal to some
              * earlier entry, or it couldn't be opened */
@@ -1890,11 +2098,11 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
             {
                 map_i = map_whole_file(fd_i, entries[i]->size);
                 /* Stop if entries[i] can't be read after all (read error) */
-                for (j = i + 1; (j < cnt) && (entries[i]->compare.unreadable == FALSE); ++j)
+                for (j = i + 1; (j < cnt) && (entries[i]->unreadable == FALSE); ++j)
                 {
                     DBGMSG("E %d %s\n  %d %s>\n", (int)entries[i]->partition, entries[i]->name, (int)entries[j]->partition, entries[j]->name);
-                    if ((entries[j]->compare.compared_equal == TRUE) ||
-                        (entries[j]->compare.unreadable == TRUE) ||
+                    if ((entries[j]->compared_equal == TRUE) ||
+                        (entries[j]->unreadable == TRUE) ||
                         (g_partitioned_compare && (entries[i]->partition == entries[j]->partition)))
                     {
                         /* Skip this - it has already been compared equal to some earlier entry, */
@@ -1926,9 +2134,17 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                             if ((map_i != MAP_FAILED) && (map_j != MAP_FAILED))
                             {
                                 DBGMSG("Comparing with memcmp\n");
-                                if (memcmp(map_i, map_j, entries[j]->size) == 0)
+                                if (mapped_memcmp(map_i, map_j, (size_t)entries[j]->size, &compared_equal) == FALSE)
                                 {
-                                    compared_equal = TRUE;
+                                    /* SIGBUS: a file shrank or can't be read.
+                                     * Compare with read() instead, which marks
+                                     * the file to blame unreadable; no more
+                                     * mappings for entries[i] */
+                                    munmap(map_i, entries[i]->size);
+                                    map_i = MAP_FAILED;
+                                    munmap(map_j, entries[j]->size);
+                                    map_j = MAP_FAILED;
+                                    compared_equal = compare_file_contents(fd_i, fd_j, entries[i], entries[j]);
                                 }
                             }
                             else
@@ -1942,9 +2158,9 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                             {
                                 DBGMSG("H - compared equal\n");
                                 /* Same code as the other 'file contents' compare */
-                                entries[j]->compare.compared_equal = TRUE;
-                                entries[j]->compare.has_match = TRUE;
-                                entries[i]->compare.has_match = TRUE;
+                                entries[j]->compared_equal = TRUE;
+                                entries[j]->has_match = TRUE;
+                                entries[i]->has_match = TRUE;
                                 if (!g_partitioned_compare || (entries[j]->partition == 1))
                                 {
                                     if (exec_argc < max_args)
@@ -1991,6 +2207,25 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                 }
                 close(fd_i);
 
+                if ((entries[i]->unreadable == TRUE) && (exec_argc > 2))
+                {
+                    /* entries[i] couldn't be read to the end: no group with
+                     * it (it would be the file to keep).  The files found
+                     * equal to it (g_argv[2...], in the order of 'entries')
+                     * are compared again among themselves */
+                    uint32_t k = 2;
+
+                    for (j = i + 1; (j < cnt) && (k < exec_argc); ++j)
+                    {
+                        if (entries[j]->name == g_argv[k])
+                        {
+                            entries[j]->compared_equal = FALSE;
+                            entries[j]->has_match = FALSE;
+                            ++k;
+                        }
+                    }
+                    exec_argc = 2;
+                }
                 if ((exec_argc > 2) && (g_invert == FALSE))
                 {
                     if (g_exec_prog == 0)
@@ -2088,10 +2323,10 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
         /* Print the files that didn't compare equal to any other file */
         for (i = 0; i < cnt; ++i)
         {
-            if ((entries[i]->compare.has_match == FALSE) &&
-                (entries[i]->compare.unreadable == FALSE))
+            if ((entries[i]->has_match == FALSE) &&
+                (entries[i]->unreadable == FALSE))
             {
-                print_unique_entry(entries[i], TRUE);
+                print_unique_entry(entries[i]);
             }
         }
     }
@@ -2118,7 +2353,7 @@ read_fully(int fd, void *buf, size_t len, EntryInfo *ei, off_t pos)
         if (n <= 0)
         {
             g_read_error = TRUE;
-            ei->compare.unreadable = TRUE;
+            ei->unreadable = TRUE;
             if (g_print_open_error == TRUE)
             {
                 fprintf(stderr, "%s:%d: Error reading %s at position %llu: %s\n", __FILE__, __LINE__, ei->name,
@@ -2155,14 +2390,14 @@ compare_file_contents(int fd_i, int fd_j, EntryInfo *entry_i, EntryInfo *entry_j
     if (lseek(fd_i, 0, SEEK_SET) == (off_t)-1)
     {
         g_read_error = TRUE;
-        entry_i->compare.unreadable = TRUE;
+        entry_i->unreadable = TRUE;
         fprintf(stderr, "%s:%d: Couldn't seek in %s -- %s\n", __FILE__, __LINE__, entry_i->name, strerror(errno));
         return FALSE;
     }
     if (lseek(fd_j, 0, SEEK_SET) == (off_t)-1)
     {
         g_read_error = TRUE;
-        entry_j->compare.unreadable = TRUE;
+        entry_j->unreadable = TRUE;
         fprintf(stderr, "%s:%d: Couldn't seek in %s -- %s\n", __FILE__, __LINE__, entry_j->name, strerror(errno));
         return FALSE;
     }
@@ -2416,12 +2651,10 @@ ensure_argv_capacity(uint32_t cap)
 }
 
 /*
- * Print a file that has no equal file (for --invert-match).  With
- * 'name_is_full', 'ei->name' already includes the path (see
- * compare_group()).
+ * Print a file that has no equal file (for --invert-match)
  */
 static void
-print_unique_entry(const EntryInfo *ei, TBool name_is_full)
+print_unique_entry(const EntryInfo *ei)
 {
     char term = g_trailing_null ? '\0' : '\n';
 
@@ -2430,17 +2663,13 @@ print_unique_entry(const EntryInfo *ei, TBool name_is_full)
         /* Only files in partition 1 are of interest */
         return;
     }
-    if ((name_is_full == TRUE) || (ei->path == 0) || (ei->path[0] == '\0'))
+    if (ei->name_is_full == TRUE)
     {
         printf("%s%c", ei->name, term);
     }
-    else if (ei->path[strlen(ei->path) - 1] == '/')
-    {
-        printf("%s%s%c", ei->path, ei->name, term);
-    }
     else
     {
-        printf("%s/%s%c", ei->path, ei->name, term);
+        printf("%s%s%s%c", dir_path(ei->path), dir_sep(ei->path), ei->name, term);
     }
 }
 
