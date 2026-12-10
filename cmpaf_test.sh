@@ -1,21 +1,41 @@
 #!/bin/sh
 #
-# Tests for cmpaf.  Run from the source directory:
+# Tests for cmpaf:
 #
 #     ./cmpaf_test.sh                      # tests ./cmpaf
 #     CMPAF=/path/to/cmpaf ./cmpaf_test.sh
 #
-# Test data is created in tst/ and tst2/.  Exits with status 0 when all
-# tests pass.  A few tests need a C compiler (for LD_PRELOAD helpers, on
-# Linux) or a non-root user; they are skipped otherwise.
+# Test data (tst/, tst2/, results/, helper programs) is created in a new
+# temporary directory under $TMPDIR or /tmp, never in the source tree
+# (which may be a synchronised folder, e.g. Dropbox).  It is removed at
+# the end, unless a test failed.  Exits with status 0 when all tests
+# pass.  A few tests need a C compiler (for LD_PRELOAD helpers, on Linux)
+# or a non-root user; they are skipped otherwise.
 
 CMPAF=${CMPAF:-./cmpaf}
-# Absolute, as some tests run cmpaf in another directory
+# Absolute, as the tests run cmpaf in other directories
 case $CMPAF in
   /*) ;;
   */*) CMPAF=$PWD/$CMPAF ;;
 esac
 CC=${CC:-cc}
+
+# The source directory (cmpaf.c, expected results), and the directory
+# the tests run in
+SRC=$(cd "$(dirname "$0")" && pwd)
+WORK=$(mktemp -d "${TMPDIR:-/tmp}/cmpaf_test.XXXXXX") || exit 1
+cleanup () {
+  chmod -R u+rwx "$WORK" 2>/dev/null
+  if [ "${failed:-0}" -eq 0 ] ; then
+    rm -rf "$WORK"
+  else
+    echo "Test data left in $WORK"
+  fi
+}
+trap cleanup EXIT
+# Also when interrupted or killed (the EXIT trap alone doesn't run then)
+trap 'exit 1' HUP INT TERM
+cd "$WORK" || exit 1
 
 passed=0
 failed=0
@@ -62,20 +82,19 @@ skip () {
 }
 
 # run_test <number> <description> <cmpaf arguments...>
-# Compares stdout with tst_results/cmpaf_<number>.expected
+# Compares stdout with $SRC/tst_results/cmpaf_<number>.expected
 run_test () {
   nr=$1
   desc=$2
   shift 2
-  run "$@" > tst_results/cmpaf_$nr.out
-  check "$nr ($desc)" "$(cat tst_results/cmpaf_$nr.expected)" "$(cat tst_results/cmpaf_$nr.out)"
+  run "$@" > results/cmpaf_$nr.out
+  check "$nr ($desc)" "$(cat "$SRC/tst_results/cmpaf_$nr.expected")" "$(cat results/cmpaf_$nr.out)"
 }
 
 # ------------------------------------------------------------------------
 # Test data
 
-rm -rf tst tst2
-mkdir -p tst/a tst/b tst/c tst_results
+mkdir -p tst/a tst/b tst/c results
 
 echo "content a1" > tst/a/a_f1
 echo "content a2" > tst/a/a_f2
@@ -421,6 +440,8 @@ check "--exec, program fails: exit status 21" "21" "$(status -x false tst)"
 check "--exec, program fails: all groups still handled" "4" \
   "$(run_err -x false tst | grep -c 'exited with status')"
 check "--exec, program killed by a signal: exit status 21" "21" "$(status -x "$PWD/tst2/killself" tst)"
+check "--exec, program killed by a signal: cmpaf stops at once" "1" \
+  "$(run_err -x "$PWD/tst2/killself" tst | grep -c 'killed by signal')"
 check "--exec, program can't be started: exit status 21" "21" "$(status -x ./no-such-program tst)"
 
 check "--exec, partitioned" \
@@ -448,10 +469,9 @@ check "--exec of a missing program: no output" "" "$(run -x ./no-such-program ts
 # ------------------------------------------------------------------------
 # Unreadable and changing files
 
-# Permissions are changed in a temporary directory outside the source
-# tree: synchronised folders (e.g. Dropbox) may undo 'chmod 000' at once
-PERM_DIR=$(mktemp -d "${TMPDIR:-/tmp}/cmpaf_test.XXXXXX")
-trap 'chmod -R u+rwx "$PERM_DIR" 2>/dev/null ; rm -rf "$PERM_DIR"' EXIT
+# (Like all test data, outside the source tree: synchronised folders,
+# e.g. Dropbox, may undo 'chmod 000' at once)
+PERM_DIR=$WORK/perm
 mkdir -p "$PERM_DIR/ur" "$PERM_DIR/urd/sub" "$PERM_DIR/md/sub"
 echo unreadable > "$PERM_DIR/ur/1"
 echo unreadable > "$PERM_DIR/ur/2"
@@ -474,11 +494,13 @@ run_err_perm () {
 
 # File systems whose inode numbers can't be trusted are refused (FAT and
 # exFAT on Cygwin).  Tested with a build that treats tmpfs that way, if
-# the temporary directory is on tmpfs and cmpaf.c is here
-if [ "$(stat -f -c %T "$PERM_DIR" 2>/dev/null)" = tmpfs ] && [ -f cmpaf.c ] &&
-   [ "$(stat -f -c %T . 2>/dev/null)" != tmpfs ] &&
+# the temporary directory is on tmpfs and the source tree (only read, as
+# a file system that works) isn't
+OTHER_FS=$SRC/tst_results
+if [ "$(stat -f -c %T "$PERM_DIR" 2>/dev/null)" = tmpfs ] && [ -f "$SRC/cmpaf.c" ] &&
+   [ "$(stat -f -c %T "$OTHER_FS" 2>/dev/null)" != tmpfs ] &&
    $CC -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64 -DNOW='"test"' -DUNRELIABLE_INODE_FS='"tmpfs"' \
-       -o tst2/cmpaf-fscheck cmpaf.c 2>/dev/null ; then
+       -o tst2/cmpaf-fscheck "$SRC/cmpaf.c" 2>/dev/null ; then
   mkdir -p "$PERM_DIR/fs"
   echo fs > "$PERM_DIR/fs/a"
   echo fs > "$PERM_DIR/fs/b"
@@ -486,8 +508,9 @@ if [ "$(stat -f -c %T "$PERM_DIR" 2>/dev/null)" = tmpfs ] && [ -f cmpaf.c ] &&
     "$(tst2/cmpaf-fscheck "$PERM_DIR/fs" >/dev/null 2>&1; echo $?)"
   check "unreliable inode numbers: no output" "" "$(tst2/cmpaf-fscheck "$PERM_DIR/fs" 2>/dev/null)"
   check "unreliable inode numbers: reported" "yes" \
-    "$(tst2/cmpaf-fscheck tst "$PERM_DIR/fs/a" 2>&1 >/dev/null | grep -q 'Not supported' && echo yes)"
-  check "unreliable inode numbers: other file systems work" "$(run tst)" "$(tst2/cmpaf-fscheck tst 2>/dev/null)"
+    "$(tst2/cmpaf-fscheck "$OTHER_FS" "$PERM_DIR/fs/a" 2>&1 >/dev/null | grep -q 'Not supported' && echo yes)"
+  check "unreliable inode numbers: other file systems work" "$(run "$OTHER_FS")" \
+    "$(tst2/cmpaf-fscheck "$OTHER_FS" 2>/dev/null)"
   check "--allow-unreliable-fs: runs" \
 "0 $PERM_DIR/fs/a
 1 $PERM_DIR/fs/b" "$(tst2/cmpaf-fscheck --allow-unreliable-fs "$PERM_DIR/fs" 2>/dev/null)"
@@ -496,7 +519,7 @@ if [ "$(stat -f -c %T "$PERM_DIR" 2>/dev/null)" = tmpfs ] && [ -f cmpaf.c ] &&
   check "--allow-unreliable-fs: warns once per file system" "1" \
     "$(tst2/cmpaf-fscheck --allow-unreliable-fs "$PERM_DIR/fs" "$PERM_DIR/fs/a" 2>&1 >/dev/null | grep -c 'Warning')"
 else
-  skip "unreliable inode numbers" "needs a C compiler, cmpaf.c, and a tmpfs temporary directory"
+  skip "unreliable inode numbers" "needs a C compiler, cmpaf.c, a tmpfs temporary directory and the source tree elsewhere"
 fi
 
 if [ -r "$PERM_DIR/ur/1" ] || [ -r "$PERM_DIR/urd/sub" ] ; then
@@ -519,6 +542,9 @@ else
     "$(run_err_perm urd | grep -q "Couldn't open directory 'urd/sub'" && echo yes)"
   check "directory beyond --max-depth is not opened" "0" "$(status_perm --max-depth 1 md)"
   check "--max-depth 0 opens no directory" "0" "$(status_perm --max-depth 0 md/sub)"
+  # ur/1 can't be read, but no file in partition 1 has its size
+  check "--partitioned-cmp: no file opened without a same-size one in the other partition" "0" \
+    "$(status_perm ur --partitioned-cmp md/a)"
 fi
 
 # Paths longer than PATH_MAX (collecting uses relative names, comparing
@@ -554,6 +580,15 @@ if [ "$( (ulimit -s 256 && ulimit -s) 2>/dev/null)" = 256 ] ; then
     "$( (ulimit -s 256 && run_perm deep130 deep130/d/d/d) | wc -l | tr -d ' ')"
 else
   skip "nesting deeper than the stack allows" "'ulimit -s 256' not possible here"
+fi
+# A descriptor is open per level: 'ulimit -n 64' allows 48 levels
+if [ "$( (ulimit -n 64 && ulimit -n) 2>/dev/null)" = 64 ] ; then
+  check "nesting deeper than the open files allow: reported as such" "yes" \
+    "$( (ulimit -n 64 && run_err_perm deep) | grep -q 'levels deep' && echo yes)"
+  check "nesting deeper than the open files allow: no open errors" "no" \
+    "$( (ulimit -n 64 && run_err_perm deep) | grep -q 'Too many open files' && echo yes || echo no)"
+else
+  skip "nesting deeper than the open files allow" "'ulimit -n 64' not possible here"
 fi
 
 # LD_PRELOAD helpers: one makes mmap() fail, so the read()-based fallback
@@ -707,6 +742,33 @@ int open(const char *p, int f, ...)
 }
 int open64(const char *p, int f, ...) { return open(p, f); }
 EOF
+  cat > tst2/openfds.c <<'EOF'
+#include <fcntl.h>
+#include <stdlib.h>
+#include <unistd.h>
+/* Run a program with N more descriptors open (as inherited from a parent) */
+int main(int argc, char *argv[])
+{
+  int i, n = atoi(argv[1]);
+  (void)argc;
+  for (i = 0; i < n; ++i)
+    if (open("/dev/null", O_RDONLY) == -1) return 126;
+  execvp(argv[2], argv + 2);
+  return 127;
+}
+EOF
+  cat > tst2/ignchld.c <<'EOF'
+#include <signal.h>
+#include <unistd.h>
+/* Run a program with SIGCHLD ignored (as a parent may leave it) */
+int main(int argc, char *argv[])
+{
+  (void)argc;
+  signal(SIGCHLD, SIG_IGN);
+  execvp(argv[1], argv + 1);
+  return 127;
+}
+EOF
   cat > tst2/swapparent.c <<'EOF'
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -795,15 +857,17 @@ EOF
      $CC -shared -fPIC -o tst2/rename.so tst2/rename.c -ldl 2>/dev/null &&
      $CC -shared -fPIC -o tst2/readerr.so tst2/readerr.c -ldl 2>/dev/null &&
      $CC -shared -fPIC -o tst2/swapfile.so tst2/swapfile.c -ldl 2>/dev/null &&
-     $CC -o tst2/showfds tst2/showfds.c 2>/dev/null ; then
+     $CC -o tst2/showfds tst2/showfds.c 2>/dev/null &&
+     $CC -o tst2/ignchld tst2/ignchld.c 2>/dev/null &&
+     $CC -o tst2/openfds tst2/openfds.c 2>/dev/null ; then
     shims=yes
   fi
 fi
 
 if [ $shims = yes ] ; then
   RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/nommap.so"
-  check "without mmap: equal files" "$(cat tst_results/cmpaf_1.expected)" "$(run tst)"
-  check "without mmap: -v" "$(cat tst_results/cmpaf_3.expected)" "$(run -v tst)"
+  check "without mmap: equal files" "$(cat "$SRC/tst_results/cmpaf_1.expected")" "$(run tst)"
+  check "without mmap: -v" "$(cat "$SRC/tst_results/cmpaf_3.expected")" "$(run -v tst)"
   check "without mmap: same CRC, different contents" \
 "0 tst2/crc/a
 1 tst2/crc/c" "$(run tst2/crc)"
@@ -891,8 +955,22 @@ if [ $shims = yes ] ; then
   check "read error in the middle of a group's first file: -v" "" "$(run -v tst2/late)"
 
   RUN_PREFIX=
-  check "--exec programs inherit no extra descriptors" "none" \
+  # The same descriptors as without cmpaf in between (the test itself
+  # may have inherited some)
+  check "--exec programs inherit no extra descriptors" "$(tst2/showfds)" \
     "$(run -x "$PWD/tst2/showfds" tst/a/a_f1 tst/b/a_f1)"
+  RUN_PREFIX="$PWD/tst2/ignchld"
+  check "--exec with SIGCHLD ignored (inherited): exit status 0" "0" "$(status -x true tst/a/a_f1 tst/b/a_f1)"
+  # 20 inherited descriptors count against 'ulimit -n' too ($PERM_DIR/deep
+  # is 200 levels deep)
+  RUN_PREFIX="$PWD/tst2/openfds 20"
+  if [ "$( (ulimit -n 64 && ulimit -n) 2>/dev/null)" = 64 ] ; then
+    check "nesting deeper than the open files allow, inherited descriptors: no open errors" "no" \
+      "$( (ulimit -n 64 && run_err_perm deep) | grep -q 'Too many open files' && echo yes || echo no)"
+  else
+    skip "nesting deeper than the open files allow, inherited descriptors" "'ulimit -n 64' not possible here"
+  fi
+  RUN_PREFIX=
 
   RUN_PREFIX="env LD_PRELOAD=$PWD/tst2/rderr.so"
   check "readdir() error: exit status 15" "15" "$(status tst)"
@@ -914,6 +992,8 @@ else
   skip "read error" "needs Linux and a C compiler (CC=$CC)"
   skip "file replaced by a FIFO or link" "needs Linux and a C compiler (CC=$CC)"
   skip "--exec programs inherit no extra descriptors" "needs Linux and a C compiler (CC=$CC)"
+  skip "--exec with SIGCHLD ignored" "needs Linux and a C compiler (CC=$CC)"
+  skip "nesting deeper than the open files allow, inherited descriptors" "needs Linux and a C compiler (CC=$CC)"
   skip "starting directory renamed while running" "needs Linux and a C compiler (CC=$CC)"
   skip "directory in the path replaced by a link" "needs Linux and a C compiler (CC=$CC)"
   skip "file shrinks while mapped" "needs Linux and a C compiler (CC=$CC)"
@@ -944,7 +1024,7 @@ check "--partitioned-cmp with nothing after it" "16" "$(status tst --partitioned
 check "--partitioned-cmp with nothing before it (after --)" "16" "$(status -- --partitioned-cmp tst)"
 check "--partitioned-cmp twice" "16" "$(status tst/a --partitioned-cmp tst/b --partitioned-cmp tst/c)"
 check "--partitioned-cmp twice: no output" "" "$(run tst/a --partitioned-cmp tst/b --partitioned-cmp tst/c)"
-VERSION=$(sed -n 's/^#define CMPAF_VERSION "\(.*\)"$/\1/p' cmpaf.c 2>/dev/null)
+VERSION=$(sed -n 's/^#define CMPAF_VERSION "\(.*\)"$/\1/p' "$SRC/cmpaf.c" 2>/dev/null)
 if [ -n "$VERSION" ] ; then
   check "--version" "cmpaf $VERSION" "$($CMPAF --version)"
   check "-V" "cmpaf $VERSION" "$($CMPAF -V)"
@@ -962,9 +1042,10 @@ check "--print-progress and --print-comments lines start with '#'" "" \
   "$(run --print-progress --print-comments tst | grep -v '^#' | grep -v '^[0-9]* tst/')"
 check "-s shows options given after it" "yes" \
   "$(run -s --max-depth 3 | grep -q 'limited to depth 3' && echo yes)"
+# (Which name is seen first, 'H', depends on the directory order)
 check "-p: no double slash" \
-"Hf tst2/hl/2
-hf tst2/hl/1" "$(run -p tst2/hl/ | grep -i '^h')"
+"tst2/hl/1
+tst2/hl/2" "$(run -p tst2/hl/ | grep -i '^h' | sed 's/^[Hh]f //' | sort)"
 if [ -w /dev/full ] ; then
   check "write error (full disk): exit status 20" "20" "$($RUN_PREFIX "$CMPAF" tst > /dev/full 2>/dev/null; echo $?)"
   check "write error, --help: exit status 20" "20" "$($RUN_PREFIX "$CMPAF" --help > /dev/full 2>/dev/null; echo $?)"

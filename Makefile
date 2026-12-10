@@ -33,7 +33,7 @@ $(OBJ)/cmpaf-1.o: cmpaf-1.c cmpaf.h Makefile
 	 $(CC) -g -c cmpaf-1.c -o $(OBJ)/cmpaf-1.o -DNOW="$(NOW)"
 
 clean:
-	rm -f cmpaf-valgrind $(OBJ)/cmpaf.o $(OBJ)/cmpaf $(OBJ)/cmpaf-dbg.o $(OBJ)/cmpaf-dbg '#Makefile#' $(OBJ)/cmpaf.exe $(OBJ)/cmpaf-1.o $(OBJ)/cmpaf-1.exe *~
+	rm -f $(OBJ)/cmpaf-valgrind $(OBJ)/cmpaf.o $(OBJ)/cmpaf $(OBJ)/cmpaf-dbg.o $(OBJ)/cmpaf-dbg '#Makefile#' $(OBJ)/cmpaf.exe $(OBJ)/cmpaf-1.o $(OBJ)/cmpaf-1.exe *~
 
 test:
 	echo NOW = $(NOW)
@@ -48,17 +48,19 @@ run_tests:	$(OBJ)/cmpaf
 	fi
 
 # Run the test suite (and a few random trees) with cmpaf under valgrind:
-# a memory error or leak makes cmpaf exit with status 99, failing the test
+# a memory error or leak makes cmpaf exit with status 99, failing the test.
+# The wrapper script goes with the binaries (in $(OBJ)); the tests and
+# the random trees make their data in temporary directories
 VALGRIND = valgrind -q --error-exitcode=99 --leak-check=full \
 	--errors-for-leak-kinds=definite,indirect --track-fds=no
 
 run_valgrind_tests:	$(OBJ)/cmpaf
 	@command -v valgrind >/dev/null 2>&1 || { echo "valgrind not found" ; exit 1 ; }
-	printf '#!/bin/sh\nexec $(VALGRIND) "%s" "$$@"\n' "$(abspath $(OBJ))/cmpaf" > cmpaf-valgrind
-	chmod +x cmpaf-valgrind
-	CMPAF=./cmpaf-valgrind ./cmpaf_test.sh
+	printf '#!/bin/sh\nexec $(VALGRIND) "%s" "$$@"\n' "$(abspath $(OBJ))/cmpaf" > $(OBJ)/cmpaf-valgrind
+	chmod +x $(OBJ)/cmpaf-valgrind
+	CMPAF=$(abspath $(OBJ))/cmpaf-valgrind ./cmpaf_test.sh
 	@if command -v python3 >/dev/null 2>&1 ; then \
-	  python3 ./cmpaf_fuzz.py --cmpaf ./cmpaf-valgrind --trees 20 ; \
+	  python3 ./cmpaf_fuzz.py --cmpaf $(abspath $(OBJ))/cmpaf-valgrind --trees 20 ; \
 	fi
 
 .PHONY:	all clean test run_tests run_valgrind_tests

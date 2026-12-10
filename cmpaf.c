@@ -81,6 +81,11 @@
 #define ERR_UNRELIABLE_FS   23 /* A file system without reliable inode numbers */
 /* #define ERR_FILE_MATCH_CNT   9 */
 
+/* Cygwin: built with -DCYGWIN=1, or detected */
+#if defined(__CYGWIN__) && !defined(CYGWIN)
+# define CYGWIN 1
+#endif
+
 #if CYGWIN == 1
 typedef struct stat hs_stat_s;
 #define hs_stat_fnc lstat
@@ -167,7 +172,8 @@ static TBool      g_check_max_depth = FALSE;
 static uint32_t   g_max_depth = 0;
 
 /* Deepest directory nesting that is traversed: the traversal is
- * recursive, so this keeps it within the stack size (see main()) */
+ * recursive and keeps a descriptor open per level, so this keeps it within
+ * the stack size and the number of open files (see main()) */
 static uint32_t   g_max_nesting = 0;
 
 /* A directory was skipped for g_max_nesting: directories reached again
@@ -177,6 +183,10 @@ static TBool      g_nesting_limit_hit = FALSE;
 /* Stack bytes allowed per nesting level: several times what
  * collect_dir_info() uses (about 450 bytes, gcc -fstack-usage) */
 #define STACK_BYTES_PER_LEVEL 2048
+
+/* Descriptors kept free of the traversal (standard streams, the starting
+ * directory, the mount table, ...) */
+#define NOFILE_RESERVE 16
 
 static TBool      g_print_entries_while_collecting = FALSE;
 
@@ -192,8 +202,9 @@ static TBool      g_print_summary = FALSE;
  * makes the exit status ERR_READ_FILE */
 static TBool      g_read_error = FALSE;
 
-/* An --exec program failed (couldn't be started, exited with non-zero
- * status or was killed); makes the exit status ERR_EXEC_FAILED */
+/* An --exec program failed (couldn't be started or exited with non-zero
+ * status); makes the exit status ERR_EXEC_FAILED.  (One killed by a
+ * signal stops cmpaf at once, with that status.) */
 static TBool      g_exec_error = FALSE;
 
 static uint32_t   g_total_files = 0;
@@ -234,6 +245,7 @@ static void release_memory_and_exit(int rv);
 static void release_memory(void);
 static void print_usage_and_exit(const char *progname, int rv);
 static TBool parse_unsigned(const char *s, unsigned long long max, unsigned long long *value);
+static rlim_t count_open_fds(rlim_t limit);
 static void print_settings_and_exit(void);
 /* static char *hs_get_current_dir_name(void); */
 static void mem_init(void);
@@ -263,6 +275,9 @@ main(int argc, char *argv[])
 
     g_print_info_fd = stdout;
     install_sigbus_handler();
+    /* waitpid() for --exec programs fails if SIGCHLD is ignored, which a
+     * parent can leave so across exec() */
+    signal(SIGCHLD, SIG_DFL);
     {
         struct rlimit rl;
 
@@ -275,6 +290,17 @@ main(int argc, char *argv[])
         {
             /* Unlimited (or unknown): as with a 128 MiB stack */
             g_max_nesting = (128u << 20) / STACK_BYTES_PER_LEVEL;
+        }
+        if ((getrlimit(RLIMIT_NOFILE, &rl) == 0) && (rl.rlim_cur != RLIM_INFINITY))
+        {
+            /* Descriptors still free: some may be inherited from the parent */
+            rlim_t free_fds = rl.rlim_cur - count_open_fds(rl.rlim_cur);
+            rlim_t levels = (free_fds > 2 * NOFILE_RESERVE) ? (free_fds - NOFILE_RESERVE) : (free_fds / 2);
+
+            if (levels < g_max_nesting)
+            {
+                g_max_nesting = (uint32_t)levels;
+            }
         }
     }
     mem_init();
@@ -800,6 +826,9 @@ print_usage_and_exit(const char *progname, int rv)
     printf("  setting one will unset the others.\n\n");
     printf("  Setting -0 (--null) will make --print-comments, --print-progress and\n");
     printf("  --print-entries go through stderr instead of stdout.\n\n");
+    printf("  In each group, files are ordered by the directory they were found in (as\n");
+    printf("  a string), then by name; files given directly as arguments come after\n");
+    printf("  those found in directories.  The file with index 0 is the first.\n\n");
     printf("  To remove all but the first file of each group, also for names with\n");
     printf("  newlines (GNU grep and sed):\n");
     printf("    cmpaf -0 dir | grep -zv '^0 ' | sed -z 's/^[0-9]* //' | xargs -0 -o rm -i\n");
@@ -811,7 +840,8 @@ print_usage_and_exit(const char *progname, int rv)
     printf("  By default, the flag '--min-file-size 1' will be set.\n\n");
     printf("  Exit status is 0 on success, %d if some file or directory couldn't be\n", ERR_READ_FILE);
     printf("  read (also with --dont-print-open-error), %d if an --exec program failed\n", ERR_EXEC_FAILED);
-    printf("  (couldn't be started, exited with non-zero status or was killed), %d if\n", ERR_WRITE);
+    printf("  (couldn't be started, exited with non-zero status or was killed; if it\n");
+    printf("  was killed by a signal, e.g. SIGPIPE, cmpaf stops at once), %d if\n", ERR_WRITE);
     printf("  the output couldn't be written (with several of these, the last one\n");
     printf("  listed), %d (see below), or another non-zero value for errors that stop\n", ERR_TOO_MANY_EQUAL);
     printf("  cmpaf, such as bad options.\n\n");
@@ -1206,7 +1236,7 @@ may_traverse(const char *path, const char *entry_name, uint32_t depth)
         g_read_error = TRUE;
         g_nesting_limit_hit = TRUE;
         fprintf(stderr, "%s:%d: Skipping directory '%s%s%s': nested more than %u levels deep (the limit\n"
-                "comes from the stack size, 'ulimit -s')\n", __FILE__, __LINE__,
+                "comes from the stack size and the number of open files, 'ulimit -s' and 'ulimit -n')\n", __FILE__, __LINE__,
                 dir_path(path), dir_sep(path), entry_name, g_max_nesting);
         return FALSE;
     }
@@ -1563,14 +1593,23 @@ compare_entries(void)
             {
                 ++idx_end;
             }
-            if (idx_end - idx_start > 1)
+            /* With --partitioned-cmp, only groups with files in both
+             * partitions (sorted by partition) can have a match */
+            if ((idx_end - idx_start > 1) &&
+                ((g_partitioned_compare == FALSE) ||
+                 ((entries[idx_start]->partition == 0) && (entries[idx_end - 1]->partition == 1))))
             {
                 compare_group(entries + idx_start, idx_end - idx_start);
             }
             else if (g_invert == TRUE)
             {
-                /* The only file with this size */
-                print_unique_entry(entries[idx_start]);
+                /* No other file with this size (in the other partition) */
+                uint32_t k;
+
+                for (k = idx_start; k < idx_end; ++k)
+                {
+                    print_unique_entry(entries[k]);
+                }
             }
             idx_start = idx_end;
         }
@@ -2309,8 +2348,10 @@ compare_actual_files(EntryInfo **entries, uint32_t cnt)
                             }
                             else if (WIFSIGNALED(child_status))
                             {
-                                g_exec_error = TRUE;
-                                fprintf(stderr, "cmpaf: '%s' was killed by signal %d\n", g_exec_prog, WTERMSIG(child_status));
+                                /* E.g. SIGPIPE: its output is gone.  Stop, as
+                                 * xargs does */
+                                fprintf(stderr, "cmpaf: '%s' was killed by signal %d; stopping.\n", g_exec_prog, WTERMSIG(child_status));
+                                release_memory_and_exit((fflush(stdout) == 0) ? ERR_EXEC_FAILED : ERR_WRITE);
                             }
                         }
                     }
@@ -2621,6 +2662,54 @@ parse_unsigned(const char *s, unsigned long long max, unsigned long long *value)
     *value = strtoull(s, &end, 10);
 
     return ((*end == '\0') && (errno == 0) && (*value <= max)) ? TRUE : FALSE;
+}
+
+/*
+ * The number of open descriptors below 'limit' (e.g. inherited ones)
+ */
+static rlim_t
+count_open_fds(rlim_t limit)
+{
+    rlim_t n = 0;
+    DIR *d = opendir("/proc/self/fd");
+
+    if (d != 0)
+    {
+        int own_fd = dirfd(d);
+        struct dirent *e;
+
+        while ((e = readdir(d)) != 0)
+        {
+            char *end;
+            unsigned long fd;
+
+            if ((e->d_name[0] < '0') || (e->d_name[0] > '9'))
+            {
+                continue;
+            }
+            fd = strtoul(e->d_name, &end, 10);
+            if ((*end == '\0') && ((long)fd != (long)own_fd) && (fd < limit))
+            {
+                ++n;
+            }
+        }
+        closedir(d);
+    }
+    else
+    {
+        /* No /proc: try each descriptor (up to a sane number) */
+        rlim_t fd;
+        rlim_t bound = (limit < 65536) ? limit : 65536;
+
+        for (fd = 0; fd < bound; ++fd)
+        {
+            if (fcntl((int)fd, F_GETFD) != -1)
+            {
+                ++n;
+            }
+        }
+    }
+    return (n < limit) ? n : limit;
 }
 
 static void

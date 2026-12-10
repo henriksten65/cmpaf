@@ -3,13 +3,18 @@
 Random-tree test for cmpaf: builds random directory trees and compares
 cmpaf's output with a simple reference implementation.
 
-    ./cmpaf_fuzz.py [ --cmpaf ./cmpaf ] [ --trees 200 ] [ --seed 0 ]
+    ./cmpaf_fuzz.py [ --cmpaf ./cmpaf ] [ --trees 200 ] [ --seed 0 ] [ --workdir dir ]
+
+The trees are built in --workdir, by default a new temporary directory
+(under $TMPDIR or /tmp), which is removed when all trees pass.
 
 The trees have few distinct file contents, sizes around the 8 kB CRC
 window, hard links, symbolic links, empty files, and names with spaces,
 newlines and leading '-'.  Checked: equal groups, -v, --partitioned-cmp
 and --partitioned-cmp -v, all with -0 so any name can be parsed, with
-random --max-depth, --min-file-size, --max-file-size and --file-match.
+random --max-depth, --min-file-size, --max-file-size and --file-match,
+and with overlapping arguments (a directory and one below it, in any
+order, in the same or in different partitions).
 Exits with status 0 when cmpaf agrees with the reference on all trees.
 """
 
@@ -20,6 +25,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 NAME_PARTS = ["f", "a b", "x", "-d", "sp ace", "new\nline", "q"]
 
@@ -119,6 +125,27 @@ def regular_files(top, flt):
     return res
 
 
+def collected(workdir, tops, flt):
+    """
+    {inode: content} that cmpaf collects for the directory arguments
+    'tops': the union over the arguments, the depth counted from each one
+    """
+    res = {}
+    for t in tops:
+        for i, c in regular_files(os.path.join(workdir, t), flt).items():
+            res.setdefault(i, c)
+    return res
+
+
+def overlapping(rng, tops, dirs, workdir):
+    """'tops', sometimes with a directory at or below one of them added"""
+    if rng.random() < 0.5:
+        return tops
+    tops = list(tops)
+    tops.insert(rng.randint(0, len(tops)), os.path.relpath(rng.choice(dirs), workdir))
+    return tops
+
+
 class Checker:
     def __init__(self, cmpaf, workdir):
         self.cmpaf = cmpaf
@@ -135,13 +162,13 @@ class Checker:
     def ino(self, name):
         return os.lstat(os.path.join(self.workdir, name)).st_ino
 
-    def check_plain(self, root, flt):
+    def check_plain(self, tops, flt):
         by_content = {}
-        for i, c in regular_files(os.path.join(self.workdir, root), flt).items():
+        for i, c in collected(self.workdir, tops, flt).items():
             by_content.setdefault(c, set()).add(i)
         exp_groups = sorted(sorted(g) for g in by_content.values() if len(g) > 1)
         exp_unique = sorted(next(iter(g)) for g in by_content.values() if len(g) == 1)
-        args = flt.args() + ["--", root]
+        args = flt.args() + ["--"] + tops
         groups = []
         for rec in self.run(args):
             idx, name = rec.split(" ", 1)
@@ -159,15 +186,13 @@ class Checker:
             return
         rng.shuffle(top)
         k = rng.randint(1, len(top) - 1)
-        p0, p1 = top[:k], top[k:]
-        f0 = {}
-        for d in p0:
-            f0.update(regular_files(os.path.join(self.workdir, d), flt))
-        f1 = {}
-        for d in p1:
-            for i, c in regular_files(os.path.join(self.workdir, d), flt).items():
-                if i not in f0:
-                    f1[i] = c
+        # Sometimes overlapping: also a directory at or below one of the
+        # others, possibly in the other partition.  Files collected in
+        # partition 0 stay there (all of it is collected first)
+        p0 = overlapping(rng, top[:k], dirs, self.workdir)
+        p1 = overlapping(rng, top[k:], dirs, self.workdir)
+        f0 = collected(self.workdir, p0, flt)
+        f1 = {i: c for i, c in collected(self.workdir, p1, flt).items() if i not in f0}
         c0 = set(f0.values())
         exp = sorted(i for i, c in f1.items() if c in c0)
         exp_v = sorted(i for i, c in f1.items() if c not in c0)
@@ -183,20 +208,20 @@ def main():
     ap.add_argument("--cmpaf", default="./cmpaf")
     ap.add_argument("--trees", type=int, default=200)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--workdir", default="tst_fuzz")
+    ap.add_argument("--workdir", default=None)
     a = ap.parse_args()
 
-    workdir = os.path.abspath(a.workdir)
+    workdir = os.path.abspath(a.workdir) if a.workdir else tempfile.mkdtemp(prefix="cmpaf_fuzz.")
     checker = Checker(os.path.abspath(a.cmpaf), workdir)
     root = "tree"
     for seed in range(a.seed, a.seed + a.trees):
         rng = random.Random(seed)
         dirs = make_tree(rng, os.path.join(workdir, root))
         try:
-            checker.check_plain(root, Filter.defaults())
+            checker.check_plain([root], Filter.defaults())
             for _ in range(3):
                 flt = Filter(rng)
-                checker.check_plain(root, flt)
+                checker.check_plain(overlapping(rng, [root], dirs, workdir), flt)
                 checker.check_partitioned(rng, root, dirs, flt)
         except AssertionError as e:
             print("Tree %d FAILED (rerun with --seed %d --trees 1; tree left in %s):\n  %s"
