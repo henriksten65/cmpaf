@@ -24,6 +24,8 @@ make
 This builds `cmpaf`, and `cmpaf-dbg`, which prints debug messages. There is no
 install target: copy `cmpaf` to a directory in your `PATH`.
 
+[NOTES.md](NOTES.md) describes how to set up bash completion.
+
 ## Usage
 
     cmpaf [ options ] [ files ... | dirs ... ]
@@ -114,3 +116,9 @@ make run_valgrind_tests   # the same under valgrind, with fewer random trees
 Test data is made in temporary directories, not in the source tree.
 [REVIEW_NOTES.md](REVIEW_NOTES.md) records design decisions and known
 limitations.
+
+## License
+
+[MIT](LICENSE): use it as you like, but keep the copyright notice in copies.
+The CRC32 code is derived from work by Gary S. Brown; see the notice in
+`cmpaf.c`.
